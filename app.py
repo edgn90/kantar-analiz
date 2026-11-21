@@ -1560,8 +1560,8 @@ def build_istanbul_39_map_df(df, tarama_secimi):
 def create_istanbul_performance_map(map_df, tarama_secimi, secilen_ilce="Tüm İlçeler"):
     """
     İstanbul'un 39 ilçesi için etkileşimli performans haritası üretir.
-    GeoJSON sınır verisi yüklendiyse poligon (choropleth) harita, ağ erişimi yoksa
-    39 ilçenin koordinatları üzerinden etkileşimli nokta haritası çizer.
+    Plotly 6+ (choropleth_map / scatter_map) ve Plotly 5 (choropleth_mapbox / scatter_mapbox)
+    sürümleriyle tam uyumlu çalışır.
     """
     color_map = {
         "%70 ve Üzeri (Hedef Üstü)": "#27ae60",
@@ -1585,54 +1585,105 @@ def create_istanbul_performance_map(map_df, tarama_secimi, secilen_ilce="Tüm İ
 
     geojson_data = load_istanbul_districts_geojson()
     if geojson_data is not None:
-        fig = px.choropleth_mapbox(
-            map_df,
-            geojson=geojson_data,
-            locations="İlçe",
-            featureidkey="properties.ilce_std",
-            color="Hedef Durumu",
-            color_discrete_map=color_map,
-            category_orders=category_orders,
-            hover_name="İlçe",
-            hover_data={
-                "İlçe": False,
-                "Sıra Metni": True,
-                "Başarı Oranı (%)": ":.2f",
-                "Yapılan / Gereken": True,
-                "Hedef Durumu": True,
-            },
-            mapbox_style="carto-positron",
-            center={"lat": center_lat, "lon": center_lon},
-            zoom=zoom_lvl,
-            opacity=0.74,
-            title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
-        )
-        fig.update_traces(marker_line_width=1.2, marker_line_color="#2c3e50")
+        if hasattr(px, "choropleth_map"):
+            fig = px.choropleth_map(
+                map_df,
+                geojson=geojson_data,
+                locations="İlçe",
+                featureidkey="properties.ilce_std",
+                color="Hedef Durumu",
+                color_discrete_map=color_map,
+                category_orders=category_orders,
+                hover_name="İlçe",
+                hover_data={
+                    "İlçe": False,
+                    "Sıra Metni": True,
+                    "Başarı Oranı (%)": ":.2f",
+                    "Yapılan / Gereken": True,
+                    "Hedef Durumu": True,
+                },
+                map_style="carto-positron",
+                center={"lat": center_lat, "lon": center_lon},
+                zoom=zoom_lvl,
+                opacity=0.74,
+                title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+            )
+            fig.update_traces(marker_line_width=1.2, marker_line_color="#2c3e50")
+        else:
+            fig = px.choropleth_mapbox(
+                map_df,
+                geojson=geojson_data,
+                locations="İlçe",
+                featureidkey="properties.ilce_std",
+                color="Hedef Durumu",
+                color_discrete_map=color_map,
+                category_orders=category_orders,
+                hover_name="İlçe",
+                hover_data={
+                    "İlçe": False,
+                    "Sıra Metni": True,
+                    "Başarı Oranı (%)": ":.2f",
+                    "Yapılan / Gereken": True,
+                    "Hedef Durumu": True,
+                },
+                mapbox_style="carto-positron",
+                center={"lat": center_lat, "lon": center_lon},
+                zoom=zoom_lvl,
+                opacity=0.74,
+                title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+            )
+            fig.update_traces(marker_line_width=1.2, marker_line_color="#2c3e50")
     else:
-        fig = px.scatter_mapbox(
-            map_df,
-            lat="Enlem",
-            lon="Boylam",
-            color="Hedef Durumu",
-            size="Balon Boyutu",
-            size_max=26,
-            color_discrete_map=color_map,
-            category_orders=category_orders,
-            hover_name="İlçe",
-            hover_data={
-                "Enlem": False,
-                "Boylam": False,
-                "Balon Boyutu": False,
-                "Sıra Metni": True,
-                "Başarı Oranı (%)": ":.2f",
-                "Yapılan / Gereken": True,
-                "Hedef Durumu": True,
-            },
-            mapbox_style="carto-positron",
-            center={"lat": center_lat, "lon": center_lon},
-            zoom=zoom_lvl,
-            title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
-        )
+        if hasattr(px, "scatter_map"):
+            fig = px.scatter_map(
+                map_df,
+                lat="Enlem",
+                lon="Boylam",
+                color="Hedef Durumu",
+                size="Balon Boyutu",
+                size_max=26,
+                color_discrete_map=color_map,
+                category_orders=category_orders,
+                hover_name="İlçe",
+                hover_data={
+                    "Enlem": False,
+                    "Boylam": False,
+                    "Balon Boyutu": False,
+                    "Sıra Metni": True,
+                    "Başarı Oranı (%)": ":.2f",
+                    "Yapılan / Gereken": True,
+                    "Hedef Durumu": True,
+                },
+                map_style="carto-positron",
+                center={"lat": center_lat, "lon": center_lon},
+                zoom=zoom_lvl,
+                title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+            )
+        else:
+            fig = px.scatter_mapbox(
+                map_df,
+                lat="Enlem",
+                lon="Boylam",
+                color="Hedef Durumu",
+                size="Balon Boyutu",
+                size_max=26,
+                color_discrete_map=color_map,
+                category_orders=category_orders,
+                hover_name="İlçe",
+                hover_data={
+                    "Enlem": False,
+                    "Boylam": False,
+                    "Balon Boyutu": False,
+                    "Sıra Metni": True,
+                    "Başarı Oranı (%)": ":.2f",
+                    "Yapılan / Gereken": True,
+                    "Hedef Durumu": True,
+                },
+                mapbox_style="carto-positron",
+                center={"lat": center_lat, "lon": center_lon},
+                zoom=zoom_lvl,
+                title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+            )
 
     fig.update_layout(
         height=560,
