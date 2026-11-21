@@ -3,6 +3,7 @@ import pandas as pd
 import io
 import os
 import glob
+import json
 import base64
 import zipfile
 import urllib.request
@@ -28,6 +29,58 @@ except Exception:
 
 # Sayfa Ayarları
 st.set_page_config(page_title="KAN-TAR Analiz Sistemi", layout="wide")
+
+ISTANBUL_39_ILCELER = [
+    "Adalar", "Arnavutköy", "Ataşehir", "Avcılar", "Bağcılar", "Bahçelievler",
+    "Bakırköy", "Başakşehir", "Bayrampaşa", "Beşiktaş", "Beykoz", "Beylikdüzü",
+    "Beyoğlu", "Büyükçekmece", "Çatalca", "Çekmeköy", "Esenler", "Esenyurt",
+    "Eyüpsultan", "Fatih", "Gaziosmanpaşa", "Güngören", "Kadıköy", "Kağıthane",
+    "Kartal", "Küçükçekmece", "Maltepe", "Pendik", "Sancaktepe", "Sarıyer",
+    "Silivri", "Sultanbeyli", "Sultangazi", "Şile", "Şişli", "Tuzla", "Ümraniye",
+    "Üsküdar", "Zeytinburnu"
+]
+
+ISTANBUL_39_COORDS = {
+    "Adalar": (40.8763, 29.0908),
+    "Arnavutköy": (41.1856, 28.7406),
+    "Ataşehir": (40.9833, 29.1167),
+    "Avcılar": (40.9792, 28.7214),
+    "Bağcılar": (41.0392, 28.8567),
+    "Bahçelievler": (41.0017, 28.8597),
+    "Bakırköy": (40.9808, 28.8722),
+    "Başakşehir": (41.0933, 28.8022),
+    "Bayrampaşa": (41.0467, 28.9119),
+    "Beşiktaş": (41.0431, 29.0094),
+    "Beykoz": (41.1236, 29.1083),
+    "Beylikdüzü": (41.0014, 28.6419),
+    "Beyoğlu": (41.0369, 28.9775),
+    "Büyükçekmece": (41.0200, 28.5853),
+    "Çatalca": (41.1436, 28.4614),
+    "Çekmeköy": (41.0333, 29.1833),
+    "Esenler": (41.0436, 28.8761),
+    "Esenyurt": (41.0342, 28.6803),
+    "Eyüpsultan": (41.0478, 28.9336),
+    "Fatih": (41.0186, 28.9497),
+    "Gaziosmanpaşa": (41.0653, 28.9125),
+    "Güngören": (41.0175, 28.8797),
+    "Kadıköy": (40.9903, 29.0292),
+    "Kağıthane": (41.0811, 28.9725),
+    "Kartal": (40.8886, 29.1856),
+    "Küçükçekmece": (41.0000, 28.7800),
+    "Maltepe": (40.9358, 29.1550),
+    "Pendik": (40.8756, 29.2333),
+    "Sancaktepe": (41.0025, 29.2317),
+    "Sarıyer": (41.1667, 29.0500),
+    "Silivri": (41.0739, 28.2464),
+    "Sultanbeyli": (40.9608, 29.2708),
+    "Sultangazi": (41.1069, 28.8667),
+    "Şile": (41.1753, 29.6133),
+    "Şişli": (41.0603, 28.9872),
+    "Tuzla": (40.8161, 29.3006),
+    "Ümraniye": (41.0167, 29.1167),
+    "Üsküdar": (41.0264, 29.0153),
+    "Zeytinburnu": (40.9944, 28.9044),
+}
 
 
 def safe_int(val, default=0):
@@ -70,6 +123,23 @@ def _tr_title_district(val):
     first_up_map = {'i': 'İ', 'ı': 'I', 'ş': 'Ş', 'ğ': 'Ğ', 'ü': 'Ü', 'ö': 'Ö', 'ç': 'Ç'}
     first_up = first_up_map.get(first, first.upper())
     return first_up + s_low[1:]
+
+
+def canonical_istanbul_district(name):
+    """
+    İlçe adını İstanbul'un 39 standart ilçe adına (ör. Eyüp -> Eyüpsultan) eşler.
+    """
+    if pd.isna(name):
+        return None
+    norm = normalize_tr_text(str(name).strip())
+    if not norm:
+        return None
+    if norm in ("eyup", "eyupsultan"):
+        return "Eyüpsultan"
+    for d in ISTANBUL_39_ILCELER:
+        if normalize_tr_text(d) == norm:
+            return d
+    return _tr_title_district(name)
 
 
 def _parse_month_components(filename):
@@ -326,6 +396,81 @@ def get_kantar_logo_base64(uploaded_logo=None):
     return None
 
 
+@st.cache_data(ttl=86400)
+def load_istanbul_districts_geojson():
+    """
+    İstanbul'un 39 ilçesinin sınırlarını içeren GeoJSON dosyasını yerel klasörden veya
+    güvenilir GitHub kaynaklarından yükleyip ilçe adlarını standartlaştırır.
+    """
+    local_candidates = [
+        "istanbul_ilceler.geojson",
+        "istanbul_districts.geojson",
+        "istanbul.geojson",
+        "istanbul.json",
+    ]
+    raw_geojson = None
+    for path in local_candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw_geojson = json.load(f)
+                break
+            except Exception:
+                continue
+
+    if raw_geojson is None:
+        try:
+            ssl._create_default_https_context = ssl._create_unverified_context
+        except Exception:
+            pass
+        urls = [
+            "https://raw.githubusercontent.com/alpers/Turkey-Maps-GeoJSON/master/istanbul.json",
+            "https://raw.githubusercontent.com/cihadturhan/tr-geojson/master/geo/istanbul-districts.json",
+            "https://raw.githubusercontent.com/enesgrahovac/istanbul-geojson/master/istanbul.geojson",
+        ]
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("type") == "FeatureCollection" and data.get("features"):
+                    raw_geojson = data
+                    break
+            except Exception:
+                continue
+
+    if not raw_geojson or "features" not in raw_geojson:
+        return None
+
+    matched_features = []
+    for feat in raw_geojson.get("features", []):
+        props = feat.get("properties") or {}
+        raw_name = None
+        for key in ["name", "NAME", "NAME_2", "ilce", "Ilce", "ILCE", "AD", "adi", "ADI", "district"]:
+            if key in props and props[key]:
+                raw_name = str(props[key]).strip()
+                break
+        if not raw_name:
+            for val in props.values():
+                if isinstance(val, str) and canonical_istanbul_district(val) in ISTANBUL_39_COORDS:
+                    raw_name = val
+                    break
+        std_name = canonical_istanbul_district(raw_name)
+        if std_name in ISTANBUL_39_COORDS:
+            new_feat = {
+                "type": "Feature",
+                "id": std_name,
+                "properties": {**props, "ilce_std": std_name},
+                "geometry": feat.get("geometry"),
+            }
+            matched_features.append(new_feat)
+
+    if len(matched_features) < 30:
+        return None
+
+    return {"type": "FeatureCollection", "features": matched_features}
+
+
 def _mapping_file_priority(path):
     """
     GitHub deposunda birden fazla ASM_AHB_Eslestirme*.xlsx dosyası varsa
@@ -543,22 +688,12 @@ def load_data(files, asm_mapping, ilce_mapping=None):
     else:
         combined_df['ASM Adı'] = "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı"
 
-    districts = [
-        "Adalar", "Arnavutköy", "Ataşehir", "Avcılar", "Bağcılar", "Bahçelievler", 
-        "Bakırköy", "Başakşehir", "Bayrampaşa", "Beşiktaş", "Beykoz", "Beylikdüzü", 
-        "Beyoğlu", "Büyükçekmece", "Çatalca", "Çekmeköy", "Esenler", "Esenyurt", 
-        "Eyüpsultan", "Fatih", "Gaziosmanpaşa", "Güngören", "Kadıköy", "Kağıthane", 
-        "Kartal", "Küçükçekmece", "Maltepe", "Pendik", "Sancaktepe", "Sarıyer", 
-        "Silivri", "Sultanbeyli", "Sultangazi", "Şile", "Şişli", "Tuzla", "Ümraniye", 
-        "Üsküdar", "Zeytinburnu"
-    ]
-    
     def get_district(birim_adi):
         norm_key = normalize_tr_text(str(birim_adi).strip())
         if norm_key in ilce_mapping:
             return ilce_mapping[norm_key]
         birim_adi_upper = str(birim_adi).upper().replace('İ', 'I')
-        for d in districts:
+        for d in ISTANBUL_39_ILCELER:
             if d.upper().replace('İ', 'I') in birim_adi_upper:
                 return d
         if "EYÜP" in birim_adi_upper or "EYUP" in birim_adi_upper:
@@ -1353,6 +1488,160 @@ def get_ilce_rapor_pdf(df, secilen_ilce, secilen_aylar, logo_b64=None):
     return pdf_buffer.getvalue()
 
 
+def build_istanbul_39_map_df(df, tarama_secimi):
+    """
+    İstanbul'un 39 ilçesinin tamamını kapsayan harita veri çerçevesini oluşturur.
+    """
+    df_ilce_sum = df.groupby('İlçe', as_index=False)[
+        ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
+    ].sum()
+
+    for t in ['Mamografi', 'Serviks', 'Kolorektal']:
+        df_ilce_sum[f'{t} Oranı'] = (
+            (df_ilce_sum[f'{t} Yapılan'] / df_ilce_sum[f'{t} Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+
+    df_ilce_sum['3 Tarama Ortalaması Oranı'] = (
+        df_ilce_sum['Mamografi Oranı'] + df_ilce_sum['Serviks Oranı'] + df_ilce_sum['Kolorektal Oranı']
+    ) / 3.0
+
+    rows = []
+    for ilce in ISTANBUL_39_ILCELER:
+        lat, lon = ISTANBUL_39_COORDS[ilce]
+        match = df_ilce_sum[df_ilce_sum['İlçe'] == ilce]
+        if not match.empty:
+            r = match.iloc[0]
+            if tarama_secimi == "3 Tarama Ortalaması":
+                oran = float(r['3 Tarama Ortalaması Oranı'])
+                ger = safe_int(r['Mamografi Gereken'] + r['Serviks Gereken'] + r['Kolorektal Gereken'])
+                yap = safe_int(r['Mamografi Yapılan'] + r['Serviks Yapılan'] + r['Kolorektal Yapılan'])
+            else:
+                oran = float(r[f'{tarama_secimi} Oranı'])
+                ger = safe_int(r[f'{tarama_secimi} Gereken'])
+                yap = safe_int(r[f'{tarama_secimi} Yapılan'])
+            veri_var = ger > 0
+        else:
+            oran = 0.0
+            ger = 0
+            yap = 0
+            veri_var = False
+
+        if not veri_var:
+            durum = "Veri Yok"
+        elif oran >= 70.0:
+            durum = "%70 ve Üzeri (Hedef Üstü)"
+        elif oran >= 50.0:
+            durum = "%50 - %69,99 (Gelişime Açık)"
+        else:
+            durum = "%50 Altı (Kritik Uyarı)"
+
+        rows.append({
+            'İlçe': ilce,
+            'Enlem': lat,
+            'Boylam': lon,
+            'Başarı Oranı (%)': round(oran, 2),
+            'Gereken': ger,
+            'Yapılan': yap,
+            'Yapılan / Gereken': f"{yap:,} / {ger:,}".replace(",", "."),
+            'Hedef Durumu': durum,
+            'Veri Var': veri_var,
+            'Balon Boyutu': max(12, min(36, int(ger / 250) + 12)) if ger > 0 else 10,
+        })
+
+    map_df = pd.DataFrame(rows)
+    map_df = map_df.sort_values(by=['Veri Var', 'Başarı Oranı (%)', 'İlçe'], ascending=[False, False, True]).reset_index(drop=True)
+    map_df['İstanbul Sırası'] = map_df.index + 1
+    map_df['Sıra Metni'] = map_df.apply(lambda r: f"{safe_int(r['İstanbul Sırası'])}. / 39" if r['Veri Var'] else "-", axis=1)
+    return map_df
+
+
+def create_istanbul_performance_map(map_df, tarama_secimi, secilen_ilce="Tüm İlçeler"):
+    """
+    İstanbul'un 39 ilçesi için etkileşimli performans haritası üretir.
+    GeoJSON sınır verisi yüklendiyse poligon (choropleth) harita, ağ erişimi yoksa
+    39 ilçenin koordinatları üzerinden etkileşimli nokta haritası çizer.
+    """
+    color_map = {
+        "%70 ve Üzeri (Hedef Üstü)": "#27ae60",
+        "%50 - %69,99 (Gelişime Açık)": "#f39c12",
+        "%50 Altı (Kritik Uyarı)": "#c0392b",
+        "Veri Yok": "#bdc3c7",
+    }
+    category_orders = {
+        "Hedef Durumu": [
+            "%70 ve Üzeri (Hedef Üstü)",
+            "%50 - %69,99 (Gelişime Açık)",
+            "%50 Altı (Kritik Uyarı)",
+            "Veri Yok",
+        ]
+    }
+
+    center_lat, center_lon, zoom_lvl = 41.05, 28.95, 8.7
+    if secilen_ilce in ISTANBUL_39_COORDS:
+        center_lat, center_lon = ISTANBUL_39_COORDS[secilen_ilce]
+        zoom_lvl = 10.3
+
+    geojson_data = load_istanbul_districts_geojson()
+    if geojson_data is not None:
+        fig = px.choropleth_mapbox(
+            map_df,
+            geojson=geojson_data,
+            locations="İlçe",
+            featureidkey="properties.ilce_std",
+            color="Hedef Durumu",
+            color_discrete_map=color_map,
+            category_orders=category_orders,
+            hover_name="İlçe",
+            hover_data={
+                "İlçe": False,
+                "Sıra Metni": True,
+                "Başarı Oranı (%)": ":.2f",
+                "Yapılan / Gereken": True,
+                "Hedef Durumu": True,
+            },
+            mapbox_style="carto-positron",
+            center={"lat": center_lat, "lon": center_lon},
+            zoom=zoom_lvl,
+            opacity=0.74,
+            title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+        )
+        fig.update_traces(marker_line_width=1.2, marker_line_color="#2c3e50")
+    else:
+        fig = px.scatter_mapbox(
+            map_df,
+            lat="Enlem",
+            lon="Boylam",
+            color="Hedef Durumu",
+            size="Balon Boyutu",
+            size_max=26,
+            color_discrete_map=color_map,
+            category_orders=category_orders,
+            hover_name="İlçe",
+            hover_data={
+                "Enlem": False,
+                "Boylam": False,
+                "Balon Boyutu": False,
+                "Sıra Metni": True,
+                "Başarı Oranı (%)": ":.2f",
+                "Yapılan / Gereken": True,
+                "Hedef Durumu": True,
+            },
+            mapbox_style="carto-positron",
+            center={"lat": center_lat, "lon": center_lon},
+            zoom=zoom_lvl,
+            title=f"İstanbul 39 İlçe Performans Haritası - {tarama_secimi}",
+        )
+
+    fig.update_layout(
+        height=560,
+        margin={"r": 10, "t": 45, "l": 10, "b": 10},
+        legend_title_text="Bakanlık %70 Hedef Durumu",
+    )
+    return fig
+
+
 st.title("📊 KAN-TAR Analiz Sistemi")
 
 asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
@@ -1417,14 +1706,15 @@ if yuklenen_dosyalar:
                 else "🔍 Eşleşmeyen / Yeni AHB"
             )
 
-            tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+            tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
                 "🎀 Mamografi Taraması", 
                 "🎗️ Serviks Taraması", 
                 "🧬 Kolorektal Taraması", 
                 "📑 İlçe Bazlı Rapor", 
                 "📈 Aylık Trend",
                 "🚨 Acil Müdahale (Sıfır Tarama)",
-                tab7_baslik
+                tab7_baslik,
+                "🗺️ İstanbul Performans Haritası"
             ])
 
             def tablo_goster(tarama_turu):
@@ -1807,6 +2097,201 @@ if yuklenen_dosyalar:
                     metric_goster(col_s, "🎗️ Serviks", "Serviks Oranı (%)")
                     metric_goster(col_k, "🧬 Kolorektal", "Kolorektal Oranı (%)")
 
+                    st.markdown("---")
+                    st.markdown("#### 🚀 Ayın Yükselenleri / Düşenleri ve Aylık Performans Matrisi")
+
+                    c_mat1, c_mat2 = st.columns([1, 1])
+                    with c_mat1:
+                        if secilen_ilce == "Tüm İlçeler":
+                            matris_kirilim = st.radio(
+                                "Karşılaştırma Düzeyi:",
+                                ["İlçe Bazlı", "ASM Bazlı"],
+                                horizontal=True,
+                                key="trend_matris_kirilim_all"
+                            )
+                            matris_base_df = df_filtrelenmis_ay[
+                                df_filtrelenmis_ay['İlçe'] != "Diğer/Kurum Tabiplikleri"
+                            ].copy()
+                        else:
+                            matris_kirilim = st.radio(
+                                "Karşılaştırma Düzeyi:",
+                                ["ASM Bazlı", "Birim (AHB) Bazlı"],
+                                horizontal=True,
+                                key="trend_matris_kirilim_ilce"
+                            )
+                            matris_base_df = df_filtrelenmis_ay[
+                                df_filtrelenmis_ay['İlçe'] == secilen_ilce
+                            ].copy()
+
+                    with c_mat2:
+                        matris_tarama = st.selectbox(
+                            "Değerlendirilecek Tarama Türü:",
+                            ["3 Tarama Ortalaması", "Mamografi", "Serviks", "Kolorektal"],
+                            key="trend_matris_tarama"
+                        )
+
+                    if matris_kirilim == "İlçe Bazlı":
+                        group_cols = ['İlçe']
+                        entity_col = 'İlçe'
+                    elif matris_kirilim == "ASM Bazlı":
+                        group_cols = ['İlçe', 'ASM Adı']
+                        entity_col = 'ASM Adı'
+                    else:
+                        group_cols = ['İlçe', 'ASM Adı', 'Birim Adı']
+                        entity_col = 'Birim Adı'
+
+                    sirali_dosyalar_matris = sort_month_labels(matris_base_df['Dosya (Ay)'].unique().tolist())
+
+                    if len(sirali_dosyalar_matris) >= 2 and not matris_base_df.empty:
+                        temiz_ay_etiketleri = {}
+                        gorulen_etiketler = set()
+                        for fn in sirali_dosyalar_matris:
+                            lbl = str(fn).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
+                            if lbl in gorulen_etiketler:
+                                lbl = str(fn).strip()
+                            gorulen_etiketler.add(lbl)
+                            temiz_ay_etiketleri[fn] = lbl
+
+                        mat_grp = matris_base_df.groupby(group_cols + ['Dosya (Ay)'], as_index=False)[
+                            ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
+                        ].sum()
+
+                        if matris_tarama == "3 Tarama Ortalaması":
+                            valid_rates = []
+                            for t in ['Mamografi', 'Serviks', 'Kolorektal']:
+                                r_series = (mat_grp[f'{t} Yapılan'] / mat_grp[f'{t} Gereken'] * 100).where(mat_grp[f'{t} Gereken'] > 0)
+                                valid_rates.append(r_series)
+                            mat_grp['Hedef_Oran'] = pd.concat(valid_rates, axis=1).mean(axis=1)
+                        else:
+                            g_col = f"{matris_tarama} Gereken"
+                            y_col = f"{matris_tarama} Yapılan"
+                            mat_grp['Hedef_Oran'] = (mat_grp[y_col] / mat_grp[g_col] * 100).where(mat_grp[g_col] > 0)
+
+                        mat_grp['Ay_Etiket'] = mat_grp['Dosya (Ay)'].map(temiz_ay_etiketleri)
+                        sirali_ay_sutunlari = [temiz_ay_etiketleri[fn] for fn in sirali_dosyalar_matris]
+
+                        mat_pivot = mat_grp.pivot(
+                            index=group_cols,
+                            columns='Ay_Etiket',
+                            values='Hedef_Oran'
+                        ).reset_index()
+
+                        mevcut_ay_sutunlari = [c for c in sirali_ay_sutunlari if c in mat_pivot.columns]
+                        mat_pivot = mat_pivot[group_cols + mevcut_ay_sutunlari].copy()
+
+                        if len(mevcut_ay_sutunlari) >= 2:
+                            prev_col = mevcut_ay_sutunlari[-2]
+                            last_col = mevcut_ay_sutunlari[-1]
+                            fark_col = "Son 2 Ay Farkı (Puan)"
+
+                            mat_pivot[fark_col] = mat_pivot[last_col] - mat_pivot[prev_col]
+                            mat_pivot = mat_pivot.sort_values(
+                                by=[last_col, entity_col],
+                                ascending=[False, True],
+                                na_position='last'
+                            ).reset_index(drop=True)
+                            mat_pivot.index += 1
+
+                            karsilastirilabilir = mat_pivot[mat_pivot[fark_col].notna()].copy()
+                            yukselenler = karsilastirilabilir[karsilastirilabilir[fark_col] > 0].sort_values(
+                                by=fark_col, ascending=False
+                            ).head(5)
+                            dusenler = karsilastirilabilir[karsilastirilabilir[fark_col] < 0].sort_values(
+                                by=fark_col, ascending=True
+                            ).head(5)
+
+                            st.caption(f"**{prev_col}** → **{last_col}** dönemi arası puan değişimi özeti ({matris_tarama}):")
+                            col_yuksel, col_dus = st.columns(2)
+
+                            with col_yuksel:
+                                st.markdown("##### 📈 Ayın En Çok Yükselenleri (İlk 5)")
+                                if yukselenler.empty:
+                                    st.info("Son ayda puan artışı gösteren birim bulunamadı.")
+                                else:
+                                    for _, r in yukselenler.iterrows():
+                                        baslik_etiket = (
+                                            f"{r[entity_col]} ({r['İlçe']})"
+                                            if entity_col != 'İlçe'
+                                            else str(r[entity_col])
+                                        )
+                                        st.metric(
+                                            label=baslik_etiket,
+                                            value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                            delta=f"+{r[fark_col]:.2f} puan"
+                                        )
+
+                            with col_dus:
+                                st.markdown("##### 📉 Ayın En Çok Düşenleri (İlk 5)")
+                                if dusenler.empty:
+                                    st.info("Son ayda puan düşüşü yaşayan birim bulunamadı.")
+                                else:
+                                    for _, r in dusenler.iterrows():
+                                        baslik_etiket = (
+                                            f"{r[entity_col]} ({r['İlçe']})"
+                                            if entity_col != 'İlçe'
+                                            else str(r[entity_col])
+                                        )
+                                        st.metric(
+                                            label=baslik_etiket,
+                                            value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                            delta=f"{r[fark_col]:.2f} puan"
+                                        )
+
+                            st.markdown(f"##### 📋 Aylık Performans Matrisi ({matris_kirilim} | {matris_tarama})")
+
+                            def _style_matrix_rate_cell(val):
+                                if pd.isna(val):
+                                    return "color: #999999;"
+                                if val >= 70.0:
+                                    return "background-color: #d4efdf; color: #145a32; font-weight: bold;"
+                                if val < 50.0:
+                                    return "background-color: #fadbd8; color: #78281f; font-weight: bold;"
+                                return ""
+
+                            def _style_matrix_diff_cell(val):
+                                if pd.isna(val):
+                                    return "color: #999999;"
+                                if val > 0:
+                                    return "color: #1e8449; font-weight: bold;"
+                                if val < 0:
+                                    return "color: #c0392b; font-weight: bold;"
+                                return ""
+
+                            format_dict = {c: "{:.2f}%" for c in mevcut_ay_sutunlari}
+                            format_dict[fark_col] = "{:+.2f}"
+
+                            styler_matris = mat_pivot.style.format(format_dict, na_rep="-")
+                            for c in mevcut_ay_sutunlari:
+                                styler_matris = styler_matris.apply(
+                                    lambda col: [_style_matrix_rate_cell(v) for v in col], subset=[c]
+                                )
+                            styler_matris = styler_matris.apply(
+                                lambda col: [_style_matrix_diff_cell(v) for v in col], subset=[fark_col]
+                            )
+                            st.dataframe(styler_matris, use_container_width=True)
+
+                            matris_pdf_df = mat_pivot.copy()
+                            for c in mevcut_ay_sutunlari:
+                                matris_pdf_df[c] = matris_pdf_df[c].apply(lambda x: f"%{x:.2f}" if pd.notna(x) else "-")
+                            matris_pdf_df[fark_col] = matris_pdf_df[fark_col].apply(lambda x: f"{x:+.2f}" if pd.notna(x) else "-")
+
+                            c_mat_ex, c_mat_pdf = st.columns(2)
+                            with c_mat_ex:
+                                st.download_button(
+                                    label="📥 Excel İndir (Aylık Matris)",
+                                    data=get_excel(mat_pivot),
+                                    file_name=f"Aylik_Performans_Matrisi_{matris_tarama.replace(' ', '_')}.xlsx",
+                                    key="trend_matris_excel_btn"
+                                )
+                            with c_mat_pdf:
+                                st.download_button(
+                                    label="📄 PDF İndir (Aylık Matris)",
+                                    data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({matris_tarama})"),
+                                    file_name=f"Aylik_Performans_Matrisi_{matris_tarama.replace(' ', '_')}.pdf",
+                                    mime="application/pdf",
+                                    key="trend_matris_pdf_btn"
+                                )
+
             with tab6:
                 st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
                 st.markdown("Bu sekmede, seçilen ilçe ve aylar kapsamında **birim özelinde hangi aylarda sıfır tarama yapıldığı** ve **kaç kez sıfır alındığı** tarama türüne göre ayrı sekmelerde listelenmektedir.")
@@ -1919,6 +2404,73 @@ if yuklenen_dosyalar:
                             file_name="Eslesmeyen_Yeni_AHB_Birimleri.xlsx",
                             key="eslesmeyen_ahb_excel_btn"
                         )
+
+            with tab8:
+                st.subheader("🗺️ İstanbul 39 İlçe İnteraktif Performans Haritası")
+                sirali_ay_harita = sort_month_labels(secilen_aylar)
+                st.caption(f"Kapsanan dönem: **{', '.join(sirali_ay_harita)}** | Bakanlık Hedef Eşiği: **%70**")
+
+                harita_tarama = st.radio(
+                    "Haritada Gösterilecek Tarama Türü:",
+                    ["Mamografi", "Serviks", "Kolorektal", "3 Tarama Ortalaması"],
+                    horizontal=True,
+                    key="istanbul_39_map_tarama_radio"
+                )
+
+                map_df = build_istanbul_39_map_df(df, harita_tarama)
+
+                gecen_39 = safe_int((map_df['Hedef Durumu'] == "%70 ve Üzeri (Hedef Üstü)").sum())
+                orta_39 = safe_int((map_df['Hedef Durumu'] == "%50 - %69,99 (Gelişime Açık)").sum())
+                kritik_39 = safe_int((map_df['Hedef Durumu'] == "%50 Altı (Kritik Uyarı)").sum())
+
+                top_ger_map = map_df['Gereken'].sum()
+                top_yap_map = map_df['Yapılan'].sum()
+                il_ort_map = (top_yap_map / top_ger_map * 100) if top_ger_map > 0 else 0.0
+
+                hm1, hm2, hm3, hm4 = st.columns(4)
+                hm1.metric("İstanbul 39 İlçe Ort.", f"%{il_ort_map:.2f}")
+                hm2.metric("🟢 %70 Hedef Üstü", f"{gecen_39} / 39 İlçe")
+                hm3.metric("🟠 %50 - %69,99 Arası", f"{orta_39} / 39 İlçe")
+                hm4.metric("🔴 %50 Altı (Kritik)", f"{kritik_39} / 39 İlçe")
+
+                if secilen_ilce != "Tüm İlçeler" and secilen_ilce in ISTANBUL_39_COORDS:
+                    st.info(f"📍 Harita odak noktası seçili ilçeye (**{secilen_ilce}**) ayarlandı. Tüm İstanbul'u görmek için sol menüden 'Tüm İlçeler'i seçebilirsiniz.")
+
+                fig_istanbul_map = create_istanbul_performance_map(map_df, harita_tarama, secilen_ilce=secilen_ilce)
+                st.plotly_chart(fig_istanbul_map, use_container_width=True)
+
+                st.markdown(f"#### 📋 İstanbul 39 İlçe Harita Veri Özeti ({harita_tarama})")
+                harita_tablo_df = map_df[['İstanbul Sırası', 'İlçe', 'Gereken', 'Yapılan', 'Başarı Oranı (%)', 'Hedef Durumu']].copy()
+                harita_tablo_df.index = harita_tablo_df['İstanbul Sırası']
+                harita_tablo_df = harita_tablo_df.drop(columns=['İstanbul Sırası'])
+
+                styler_map_tbl = harita_tablo_df.style.format({
+                    'Gereken': "{:.0f}",
+                    'Yapılan': "{:.0f}",
+                    'Başarı Oranı (%)': "{:.2f}%"
+                })
+                styler_map_tbl = style_gradient_safe(styler_map_tbl, 'Başarı Oranı (%)', cmap_type='Blues')
+                st.dataframe(styler_map_tbl, use_container_width=True)
+
+                harita_pdf_df = harita_tablo_df.reset_index().copy()
+                harita_pdf_df['Başarı Oranı (%)'] = harita_pdf_df['Başarı Oranı (%)'].apply(lambda x: f"%{x:.2f}")
+
+                cm1, cm2 = st.columns(2)
+                with cm1:
+                    st.download_button(
+                        label="📥 Excel İndir (39 İlçe Harita Özeti)",
+                        data=get_excel(harita_tablo_df.reset_index()),
+                        file_name=f"Istanbul_39_Ilce_Harita_Ozeti_{harita_tarama.replace(' ', '_')}.xlsx",
+                        key="istanbul_map_excel_btn"
+                    )
+                with cm2:
+                    st.download_button(
+                        label="📄 PDF İndir (39 İlçe Harita Özeti)",
+                        data=get_pdf(harita_pdf_df, f"İstanbul 39 İlçe Performans Haritası Özeti - {harita_tarama}"),
+                        file_name=f"Istanbul_39_Ilce_Harita_Ozeti_{harita_tarama.replace(' ', '_')}.pdf",
+                        mime="application/pdf",
+                        key="istanbul_map_pdf_btn"
+                    )
 
         else:
             st.warning("Lütfen sol menüden analiz edilecek en az bir ay (dosya) seçin.")
