@@ -1050,11 +1050,11 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
-def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, df_aylik=None, logo_b64=None):
+def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None):
     """
-    Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, aylık trendde
-    son ayda 3 tarama türünde ayrı ayrı en çok yükselen/düşen 5 ilçeyi, il sıralaması
-    grafiklerini ve karşılaştırmalı ilçe sıralama tablosunu içeren Yönetici Özeti PDF'i üretir.
+    Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
+    geçen ilçe özetini, il sıralaması grafiklerini ve karşılaştırmalı ilçe sıralama tablosunu
+    içeren Yönetici Özeti PDF'i üretir.
     """
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
@@ -1102,6 +1102,7 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, df_aylik=None, logo_b64=N
         return f"<b>%{oran:.2f}</b>"
 
     ozet_kartlar = {}
+    baraj_ozet_satirlar = ""
     for t in ['Mamografi', 'Serviks', 'Kolorektal']:
         top_ger = safe_int(df[f'{t} Gereken'].sum())
         top_yap = safe_int(df[f'{t} Yapılan'].sum())
@@ -1113,145 +1114,51 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, df_aylik=None, logo_b64=N
         en_dusuk_ad = sirali_t.iloc[-1]['İlçe'] if not sirali_t.empty else "-"
         en_dusuk_oran = float(sirali_t.iloc[-1][f'{t} Oranı']) if not sirali_t.empty else 0.0
 
+        gecen_df = sirali_t[sirali_t[f'{t} Oranı'] >= 70.0]
+        gecen_sayi = len(gecen_df)
+        kalan_sayi = max(0, toplam_ilce_sayisi - gecen_sayi)
+        gecen_ilceler_str = (
+            ", ".join([f"{r['İlçe']} (%{r[f'{t} Oranı']:.1f})" for _, r in gecen_df.iterrows()])
+            if not gecen_df.empty else "Hedef barajını geçen ilçe bulunmamaktadır."
+        )
+
         ozet_kartlar[t] = {
             'top_ger': f"{top_ger:,}".replace(",", "."),
             'top_yap': f"{top_yap:,}".replace(",", "."),
             'il_oran_html': format_oran_exec(il_oran),
+            'gecen_sayi': gecen_sayi,
+            'kalan_sayi': kalan_sayi,
             'en_iyi': f"{en_iyi_ad} (%{en_iyi_oran:.2f})",
             'en_dusuk': f"{en_dusuk_ad} (%{en_dusuk_oran:.2f})",
         }
 
-    # --- BÖLÜM 2: AYLIK TRENDDE SON AYDA EN ÇOK YÜKSELEN / DÜŞEN 5 İLÇE ---
-    trend_bolumu_html = ""
-    if df_aylik is not None and not df_aylik.empty and 'Dosya (Ay)' in df_aylik.columns:
-        trend_base = df_aylik[df_aylik['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
-        if trend_base.empty:
-            trend_base = df_aylik.copy()
-
-        sirali_dosyalar_tr = sort_month_labels(trend_base['Dosya (Ay)'].unique().tolist())
-        if len(sirali_dosyalar_tr) >= 2:
-            temiz_ay_map = {}
-            gorulen_lbl = set()
-            for fn in sirali_dosyalar_tr:
-                lbl = str(fn).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
-                if lbl in gorulen_lbl:
-                    lbl = str(fn).strip()
-                gorulen_lbl.add(lbl)
-                temiz_ay_map[fn] = lbl
-
-            son_iki_dosya = sirali_dosyalar_tr[-2:]
-            prev_dosya, last_dosya = son_iki_dosya[0], son_iki_dosya[1]
-            prev_ay_lbl, last_ay_lbl = temiz_ay_map[prev_dosya], temiz_ay_map[last_dosya]
-
-            trend_sub = trend_base[trend_base['Dosya (Ay)'].isin(son_iki_dosya)].groupby(
-                ['İlçe', 'Dosya (Ay)'], as_index=False
-            )[
-                ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
-            ].sum()
-
-            trend_bolumu_html += f"""
-            <h2>2. Aylık Trend: Son Ayda En Çok Yükselen ve Düşen 5 İlçe ({prev_ay_lbl} &rarr; {last_ay_lbl})</h2>
-            <div class="legend-note">
-                <b>Karşılaştırma Dönemi:</b> <b>{prev_ay_lbl}</b> ile <b>{last_ay_lbl}</b> arasındaki puan değişimine göre hesaplanmıştır.
-            </div>
-            """
-
-            for tarama_turu in ['Mamografi', 'Serviks', 'Kolorektal']:
-                g_col = f"{tarama_turu} Gereken"
-                y_col = f"{tarama_turu} Yapılan"
-                t_df = trend_sub[['İlçe', 'Dosya (Ay)', g_col, y_col]].copy()
-                t_df['Oran'] = (t_df[y_col] / t_df[g_col] * 100).where(t_df[g_col] > 0)
-
-                piv = t_df.pivot(index='İlçe', columns='Dosya (Ay)', values='Oran').reset_index()
-                if prev_dosya in piv.columns and last_dosya in piv.columns:
-                    piv['Fark'] = piv[last_dosya] - piv[prev_dosya]
-                    valid_piv = piv[piv['Fark'].notna()].copy()
-
-                    yukselen5 = valid_piv[valid_piv['Fark'] > 0].sort_values(
-                        by=['Fark', 'İlçe'], ascending=[False, True]
-                    ).head(5).reset_index(drop=True)
-                    dusen5 = valid_piv[valid_piv['Fark'] < 0].sort_values(
-                        by=['Fark', 'İlçe'], ascending=[True, True]
-                    ).head(5).reset_index(drop=True)
-
-                    yuksel_rows = ""
-                    if yukselen5.empty:
-                        yuksel_rows = "<tr><td colspan='5' style='color: #777;'>Puan artışı gösteren ilçe bulunamadı.</td></tr>"
-                    else:
-                        for i, r in yukselen5.iterrows():
-                            yuksel_rows += f"""
-                            <tr>
-                                <td><b>{i + 1}.</b></td>
-                                <td class="left-align"><b>{r['İlçe']}</b></td>
-                                <td>%{r[prev_dosya]:.2f}</td>
-                                <td>%{r[last_dosya]:.2f}</td>
-                                <td style="color: #1e8449; font-weight: bold;">+{r['Fark']:.2f}</td>
-                            </tr>
-                            """
-
-                    dus_rows = ""
-                    if dusen5.empty:
-                        dus_rows = "<tr><td colspan='5' style='color: #777;'>Puan düşüşü yaşayan ilçe bulunamadı.</td></tr>"
-                    else:
-                        for i, r in dusen5.iterrows():
-                            dus_rows += f"""
-                            <tr>
-                                <td><b>{i + 1}.</b></td>
-                                <td class="left-align"><b>{r['İlçe']}</b></td>
-                                <td>%{r[prev_dosya]:.2f}</td>
-                                <td>%{r[last_dosya]:.2f}</td>
-                                <td style="color: #c0392b; font-weight: bold;">{r['Fark']:.2f}</td>
-                            </tr>
-                            """
-
-                    trend_bolumu_html += f"""
-                    <h3>{tarama_turu} Taraması - Aylık Değişim Özeti</h3>
-                    <table style="width: 100%; border: none; margin-bottom: 6px;">
-                        <tr>
-                            <td width="49%" style="border: none; vertical-align: top; padding: 0;">
-                                <table>
-                                    <tr>
-                                        <th colspan="5" style="background-color: #d4efdf; color: #145a32;">En Çok Yükselen 5 İlçe</th>
-                                    </tr>
-                                    <tr>
-                                        <th width="10%">Sıra</th>
-                                        <th class="left-align" width="34%">İlçe</th>
-                                        <th width="18%">Önceki</th>
-                                        <th width="18%">Son Ay</th>
-                                        <th width="20%">Fark (Puan)</th>
-                                    </tr>
-                                    {yuksel_rows}
-                                </table>
-                            </td>
-                            <td width="2%" style="border: none;"></td>
-                            <td width="49%" style="border: none; vertical-align: top; padding: 0;">
-                                <table>
-                                    <tr>
-                                        <th colspan="5" style="background-color: #fadbd8; color: #78281f;">En Çok Düşen 5 İlçe</th>
-                                    </tr>
-                                    <tr>
-                                        <th width="10%">Sıra</th>
-                                        <th class="left-align" width="34%">İlçe</th>
-                                        <th width="18%">Önceki</th>
-                                        <th width="18%">Son Ay</th>
-                                        <th width="20%">Fark (Puan)</th>
-                                    </tr>
-                                    {dus_rows}
-                                </table>
-                            </td>
-                        </tr>
-                    </table>
-                    """
-        else:
-            trend_bolumu_html = """
-            <h2>2. Aylık Trend: Son Ayda En Çok Yükselen ve Düşen 5 İlçe</h2>
-            <div class="legend-note">Aylık değişim analizi için sol menüden en az 2 ay seçilmelidir.</div>
-            """
-    else:
-        trend_bolumu_html = """
-        <h2>2. Aylık Trend: Son Ayda En Çok Yükselen ve Düşen 5 İlçe</h2>
-        <div class="legend-note">Aylık değişim analizi için en az 2 aylık veri gereklidir.</div>
+        baraj_ozet_satirlar += f"""
+        <tr>
+            <td class="left-align"><b>{t}</b></td>
+            <td style="color: #1e8449; font-weight: bold;">{gecen_sayi} / {toplam_ilce_sayisi}</td>
+            <td style="color: #c0392b; font-weight: bold;">{kalan_sayi}</td>
+            <td class="left-align" style="font-size: 7.8px; line-height: 1.35;">{gecen_ilceler_str}</td>
+        </tr>
         """
+
+    uc_tarama_gecen = ilce_grup[ilce_grup['Gecilen Baraj Sayisi'] == 3]['İlçe'].tolist()
+    uc_tarama_str = ", ".join(uc_tarama_gecen) if uc_tarama_gecen else "Henüz 3 taramada birden %70 barajını geçen ilçe bulunmamaktadır."
+
+    baraj_bolumu_html = f"""
+    <h2>2. %70 Hedef Barajı Özeti</h2>
+    <div class="legend-note">
+        <b>3 Taramada Birden %70 Barajını Geçen İlçeler ({len(uc_tarama_gecen)} İlçe):</b> {uc_tarama_str}
+    </div>
+    <table>
+        <tr>
+            <th class="left-align" width="14%">Tarama Türü</th>
+            <th width="13%">%70 Üstü İlçe</th>
+            <th width="13%">%70 Altı İlçe</th>
+            <th class="left-align" width="60%">%70 Hedef Barajını Geçen İlçeler ve Oranları</th>
+        </tr>
+        {baraj_ozet_satirlar}
+    </table>
+    """
 
     if logo_b64:
         ust_baslik_html = f"""
@@ -1327,7 +1234,6 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, df_aylik=None, logo_b64=N
         h1 {{ text-align: center; color: #2c3e50; font-size: 16px; margin-bottom: 4px; font-family: {font_family}; }}
         .header-info {{ text-align: center; font-size: 10.5px; margin-bottom: 14px; color: #7f8c8d; font-family: {font_family}; }}
         h2 {{ color: #2c3e50; font-size: 12.5px; border-bottom: 1.5px solid #34495e; padding-bottom: 3px; margin-top: 14px; margin-bottom: 8px; font-family: {font_family}; }}
-        h3 {{ color: #34495e; font-size: 10.5px; margin-top: 8px; margin-bottom: 4px; font-family: {font_family}; }}
         table {{ border-collapse: collapse; width: 100%; margin-bottom: 8px; }}
         th, td {{ border: 1px solid #bdc3c7; padding: 3.5px 3px; font-size: 8px; font-family: {font_family}; text-align: center; }}
         th {{ background-color: #ecf0f1; font-weight: bold; }}
@@ -1352,22 +1258,25 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, df_aylik=None, logo_b64=N
                 <td>
                     <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Mamografi']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Mamografi']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Mamografi']['top_yap']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Mamografi']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
                     <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
                 </td>
                 <td>
                     <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Serviks']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Serviks']['top_yap']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Serviks']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
                     <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
                 </td>
                 <td>
                     <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Kolorektal']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Kolorektal']['top_yap']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Kolorektal']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
                     <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Kolorektal']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Kolorektal']['en_dusuk']}</b></div>
                 </td>
             </tr>
         </table>
 
-        {trend_bolumu_html}
+        {baraj_bolumu_html}
 
         <h2>3. Tarama Türlerine Göre Tüm İlçelerin İl Sıralaması Grafikleri</h2>
         {ranking_charts_html}
@@ -1674,17 +1583,12 @@ if uploaded_files:
             with col_il_info:
                 st.markdown(
                     f"Seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında İstanbul genelindeki tüm ilçelerin "
-                    "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) il geneli sayı ve oranlarını**, **son ayda en çok "
-                    "yükselen ve düşen 5 ilçeyi** ve **tüm ilçelerin karşılaştırmalı il sıralamalarını** grafikler ve "
+                    "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) il geneli sayı ve oranlarını**, **%70 hedef "
+                    "barajını geçen ilçe özetini** ve **tüm ilçelerin karşılaştırmalı il sıralamalarını** grafikler ve "
                     "tablolarla tek bir yönetici özeti PDF dosyası olarak indirebilirsiniz."
                 )
             with col_il_btn:
-                il_ozet_pdf = get_istanbul_yonetici_ozeti_pdf(
-                    df,
-                    secilen_aylar,
-                    df_aylik=df_filtrelenmis_ay,
-                    logo_b64=kantar_logo_b64
-                )
+                il_ozet_pdf = get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=kantar_logo_b64)
                 st.download_button(
                     label="📑 İstanbul İl Geneli Yönetici Özeti PDF İndir",
                     data=il_ozet_pdf,
