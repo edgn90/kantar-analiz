@@ -1810,35 +1810,26 @@ if yuklenen_dosyalar:
                     st.markdown("---")
                     st.markdown("#### 🚀 Ayın Yükselenleri / Düşenleri ve Aylık Performans Matrisi")
 
-                    c_mat1, c_mat2 = st.columns([1, 1])
-                    with c_mat1:
-                        if secilen_ilce == "Tüm İlçeler":
-                            matris_kirilim = st.radio(
-                                "Karşılaştırma Düzeyi:",
-                                ["İlçe Bazlı", "ASM Bazlı"],
-                                horizontal=True,
-                                key="trend_matris_kirilim_all"
-                            )
-                            matris_base_df = df_filtrelenmis_ay[
-                                df_filtrelenmis_ay['İlçe'] != "Diğer/Kurum Tabiplikleri"
-                            ].copy()
-                        else:
-                            matris_kirilim = st.radio(
-                                "Karşılaştırma Düzeyi:",
-                                ["ASM Bazlı", "Birim (AHB) Bazlı"],
-                                horizontal=True,
-                                key="trend_matris_kirilim_ilce"
-                            )
-                            matris_base_df = df_filtrelenmis_ay[
-                                df_filtrelenmis_ay['İlçe'] == secilen_ilce
-                            ].copy()
-
-                    with c_mat2:
-                        matris_tarama = st.selectbox(
-                            "Değerlendirilecek Tarama Türü:",
-                            ["3 Tarama Ortalaması", "Mamografi", "Serviks", "Kolorektal"],
-                            key="trend_matris_tarama"
+                    if secilen_ilce == "Tüm İlçeler":
+                        matris_kirilim = st.radio(
+                            "Karşılaştırma Düzeyi:",
+                            ["İlçe Bazlı", "ASM Bazlı"],
+                            horizontal=True,
+                            key="trend_matris_kirilim_all"
                         )
+                        matris_base_df = df_filtrelenmis_ay[
+                            df_filtrelenmis_ay['İlçe'] != "Diğer/Kurum Tabiplikleri"
+                        ].copy()
+                    else:
+                        matris_kirilim = st.radio(
+                            "Karşılaştırma Düzeyi:",
+                            ["ASM Bazlı", "Birim (AHB) Bazlı"],
+                            horizontal=True,
+                            key="trend_matris_kirilim_ilce"
+                        )
+                        matris_base_df = df_filtrelenmis_ay[
+                            df_filtrelenmis_ay['İlçe'] == secilen_ilce
+                        ].copy()
 
                     if matris_kirilim == "İlçe Bazlı":
                         group_cols = ['İlçe']
@@ -1862,145 +1853,152 @@ if yuklenen_dosyalar:
                             gorulen_etiketler.add(lbl)
                             temiz_ay_etiketleri[fn] = lbl
 
-                        mat_grp = matris_base_df.groupby(group_cols + ['Dosya (Ay)'], as_index=False)[
+                        mat_grp_base = matris_base_df.groupby(group_cols + ['Dosya (Ay)'], as_index=False)[
                             ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
                         ].sum()
-
-                        if matris_tarama == "3 Tarama Ortalaması":
-                            valid_rates = []
-                            for t in ['Mamografi', 'Serviks', 'Kolorektal']:
-                                r_series = (mat_grp[f'{t} Yapılan'] / mat_grp[f'{t} Gereken'] * 100).where(mat_grp[f'{t} Gereken'] > 0)
-                                valid_rates.append(r_series)
-                            mat_grp['Hedef_Oran'] = pd.concat(valid_rates, axis=1).mean(axis=1)
-                        else:
-                            g_col = f"{matris_tarama} Gereken"
-                            y_col = f"{matris_tarama} Yapılan"
-                            mat_grp['Hedef_Oran'] = (mat_grp[y_col] / mat_grp[g_col] * 100).where(mat_grp[g_col] > 0)
-
-                        mat_grp['Ay_Etiket'] = mat_grp['Dosya (Ay)'].map(temiz_ay_etiketleri)
+                        mat_grp_base['Ay_Etiket'] = mat_grp_base['Dosya (Ay)'].map(temiz_ay_etiketleri)
                         sirali_ay_sutunlari = [temiz_ay_etiketleri[fn] for fn in sirali_dosyalar_matris]
 
-                        mat_pivot = mat_grp.pivot(
-                            index=group_cols,
-                            columns='Ay_Etiket',
-                            values='Hedef_Oran'
-                        ).reset_index()
+                        def _style_matrix_rate_cell(val):
+                            if pd.isna(val):
+                                return "color: #999999;"
+                            if val >= 70.0:
+                                return "background-color: #d4efdf; color: #145a32; font-weight: bold;"
+                            if val < 50.0:
+                                return "background-color: #fadbd8; color: #78281f; font-weight: bold;"
+                            return ""
 
-                        mevcut_ay_sutunlari = [c for c in sirali_ay_sutunlari if c in mat_pivot.columns]
-                        mat_pivot = mat_pivot[group_cols + mevcut_ay_sutunlari].copy()
+                        def _style_matrix_diff_cell(val):
+                            if pd.isna(val):
+                                return "color: #999999;"
+                            if val > 0:
+                                return "color: #1e8449; font-weight: bold;"
+                            if val < 0:
+                                return "color: #c0392b; font-weight: bold;"
+                            return ""
 
-                        if len(mevcut_ay_sutunlari) >= 2:
-                            prev_col = mevcut_ay_sutunlari[-2]
-                            last_col = mevcut_ay_sutunlari[-1]
-                            fark_col = "Son 2 Ay Farkı (Puan)"
+                        def render_tarama_matris_ve_degisim(tarama_turu):
+                            mat_grp = mat_grp_base.copy()
+                            g_col = f"{tarama_turu} Gereken"
+                            y_col = f"{tarama_turu} Yapılan"
+                            mat_grp['Hedef_Oran'] = (mat_grp[y_col] / mat_grp[g_col] * 100).where(mat_grp[g_col] > 0)
 
-                            mat_pivot[fark_col] = mat_pivot[last_col] - mat_pivot[prev_col]
-                            mat_pivot = mat_pivot.sort_values(
-                                by=[last_col, entity_col],
-                                ascending=[False, True],
-                                na_position='last'
-                            ).reset_index(drop=True)
-                            mat_pivot.index += 1
+                            mat_pivot = mat_grp.pivot(
+                                index=group_cols,
+                                columns='Ay_Etiket',
+                                values='Hedef_Oran'
+                            ).reset_index()
 
-                            karsilastirilabilir = mat_pivot[mat_pivot[fark_col].notna()].copy()
-                            yukselenler = karsilastirilabilir[karsilastirilabilir[fark_col] > 0].sort_values(
-                                by=fark_col, ascending=False
-                            ).head(5)
-                            dusenler = karsilastirilabilir[karsilastirilabilir[fark_col] < 0].sort_values(
-                                by=fark_col, ascending=True
-                            ).head(5)
+                            mevcut_ay_sutunlari = [c for c in sirali_ay_sutunlari if c in mat_pivot.columns]
+                            mat_pivot = mat_pivot[group_cols + mevcut_ay_sutunlari].copy()
 
-                            st.caption(f"**{prev_col}** → **{last_col}** dönemi arası puan değişimi özeti ({matris_tarama}):")
-                            col_yuksel, col_dus = st.columns(2)
+                            if len(mevcut_ay_sutunlari) >= 2:
+                                prev_col = mevcut_ay_sutunlari[-2]
+                                last_col = mevcut_ay_sutunlari[-1]
+                                fark_col = "Son 2 Ay Farkı (Puan)"
 
-                            with col_yuksel:
-                                st.markdown("##### 📈 Ayın En Çok Yükselenleri (İlk 5)")
-                                if yukselenler.empty:
-                                    st.info("Son ayda puan artışı gösteren birim bulunamadı.")
-                                else:
-                                    for _, r in yukselenler.iterrows():
-                                        baslik_etiket = (
-                                            f"{r[entity_col]} ({r['İlçe']})"
-                                            if entity_col != 'İlçe'
-                                            else str(r[entity_col])
-                                        )
-                                        st.metric(
-                                            label=baslik_etiket,
-                                            value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
-                                            delta=f"+{r[fark_col]:.2f} puan"
-                                        )
+                                mat_pivot[fark_col] = mat_pivot[last_col] - mat_pivot[prev_col]
+                                mat_pivot = mat_pivot.sort_values(
+                                    by=[last_col, entity_col],
+                                    ascending=[False, True],
+                                    na_position='last'
+                                ).reset_index(drop=True)
+                                mat_pivot.index += 1
 
-                            with col_dus:
-                                st.markdown("##### 📉 Ayın En Çok Düşenleri (İlk 5)")
-                                if dusenler.empty:
-                                    st.info("Son ayda puan düşüşü yaşayan birim bulunamadı.")
-                                else:
-                                    for _, r in dusenler.iterrows():
-                                        baslik_etiket = (
-                                            f"{r[entity_col]} ({r['İlçe']})"
-                                            if entity_col != 'İlçe'
-                                            else str(r[entity_col])
-                                        )
-                                        st.metric(
-                                            label=baslik_etiket,
-                                            value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
-                                            delta=f"{r[fark_col]:.2f} puan"
-                                        )
+                                karsilastirilabilir = mat_pivot[mat_pivot[fark_col].notna()].copy()
+                                yukselenler = karsilastirilabilir[karsilastirilabilir[fark_col] > 0].sort_values(
+                                    by=fark_col, ascending=False
+                                ).head(5)
+                                dusenler = karsilastirilabilir[karsilastirilabilir[fark_col] < 0].sort_values(
+                                    by=fark_col, ascending=True
+                                ).head(5)
 
-                            st.markdown(f"##### 📋 Aylık Performans Matrisi ({matris_kirilim} | {matris_tarama})")
+                                st.caption(f"**{prev_col}** → **{last_col}** dönemi arası puan değişimi özeti ({tarama_turu}):")
+                                col_yuksel, col_dus = st.columns(2)
 
-                            def _style_matrix_rate_cell(val):
-                                if pd.isna(val):
-                                    return "color: #999999;"
-                                if val >= 70.0:
-                                    return "background-color: #d4efdf; color: #145a32; font-weight: bold;"
-                                if val < 50.0:
-                                    return "background-color: #fadbd8; color: #78281f; font-weight: bold;"
-                                return ""
+                                with col_yuksel:
+                                    st.markdown("##### 📈 Ayın En Çok Yükselenleri (İlk 5)")
+                                    if yukselenler.empty:
+                                        st.info("Son ayda puan artışı gösteren birim bulunamadı.")
+                                    else:
+                                        for _, r in yukselenler.iterrows():
+                                            baslik_etiket = (
+                                                f"{r[entity_col]} ({r['İlçe']})"
+                                                if entity_col != 'İlçe'
+                                                else str(r[entity_col])
+                                            )
+                                            st.metric(
+                                                label=baslik_etiket,
+                                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                                delta=f"+{r[fark_col]:.2f} puan"
+                                            )
 
-                            def _style_matrix_diff_cell(val):
-                                if pd.isna(val):
-                                    return "color: #999999;"
-                                if val > 0:
-                                    return "color: #1e8449; font-weight: bold;"
-                                if val < 0:
-                                    return "color: #c0392b; font-weight: bold;"
-                                return ""
+                                with col_dus:
+                                    st.markdown("##### 📉 Ayın En Çok Düşenleri (İlk 5)")
+                                    if dusenler.empty:
+                                        st.info("Son ayda puan düşüşü yaşayan birim bulunamadı.")
+                                    else:
+                                        for _, r in dusenler.iterrows():
+                                            baslik_etiket = (
+                                                f"{r[entity_col]} ({r['İlçe']})"
+                                                if entity_col != 'İlçe'
+                                                else str(r[entity_col])
+                                            )
+                                            st.metric(
+                                                label=baslik_etiket,
+                                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                                delta=f"{r[fark_col]:.2f} puan"
+                                            )
 
-                            format_dict = {c: "{:.2f}%" for c in mevcut_ay_sutunlari}
-                            format_dict[fark_col] = "{:+.2f}"
+                                st.markdown(f"##### 📋 Aylık Performans Matrisi ({matris_kirilim} | {tarama_turu})")
 
-                            styler_matris = mat_pivot.style.format(format_dict, na_rep="-")
-                            for c in mevcut_ay_sutunlari:
+                                format_dict = {c: "{:.2f}%" for c in mevcut_ay_sutunlari}
+                                format_dict[fark_col] = "{:+.2f}"
+
+                                styler_matris = mat_pivot.style.format(format_dict, na_rep="-")
+                                for c in mevcut_ay_sutunlari:
+                                    styler_matris = styler_matris.apply(
+                                        lambda col: [_style_matrix_rate_cell(v) for v in col], subset=[c]
+                                    )
                                 styler_matris = styler_matris.apply(
-                                    lambda col: [_style_matrix_rate_cell(v) for v in col], subset=[c]
+                                    lambda col: [_style_matrix_diff_cell(v) for v in col], subset=[fark_col]
                                 )
-                            styler_matris = styler_matris.apply(
-                                lambda col: [_style_matrix_diff_cell(v) for v in col], subset=[fark_col]
-                            )
-                            st.dataframe(styler_matris, use_container_width=True)
+                                st.dataframe(styler_matris, use_container_width=True)
 
-                            matris_pdf_df = mat_pivot.copy()
-                            for c in mevcut_ay_sutunlari:
-                                matris_pdf_df[c] = matris_pdf_df[c].apply(lambda x: f"%{x:.2f}" if pd.notna(x) else "-")
-                            matris_pdf_df[fark_col] = matris_pdf_df[fark_col].apply(lambda x: f"{x:+.2f}" if pd.notna(x) else "-")
+                                matris_pdf_df = mat_pivot.copy()
+                                for c in mevcut_ay_sutunlari:
+                                    matris_pdf_df[c] = matris_pdf_df[c].apply(lambda x: f"%{x:.2f}" if pd.notna(x) else "-")
+                                matris_pdf_df[fark_col] = matris_pdf_df[fark_col].apply(lambda x: f"{x:+.2f}" if pd.notna(x) else "-")
 
-                            c_mat_ex, c_mat_pdf = st.columns(2)
-                            with c_mat_ex:
-                                st.download_button(
-                                    label="📥 Excel İndir (Aylık Matris)",
-                                    data=get_excel(mat_pivot),
-                                    file_name=f"Aylik_Performans_Matrisi_{matris_tarama.replace(' ', '_')}.xlsx",
-                                    key="trend_matris_excel_btn"
-                                )
-                            with c_mat_pdf:
-                                st.download_button(
-                                    label="📄 PDF İndir (Aylık Matris)",
-                                    data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({matris_tarama})"),
-                                    file_name=f"Aylik_Performans_Matrisi_{matris_tarama.replace(' ', '_')}.pdf",
-                                    mime="application/pdf",
-                                    key="trend_matris_pdf_btn"
-                                )
+                                c_mat_ex, c_mat_pdf = st.columns(2)
+                                with c_mat_ex:
+                                    st.download_button(
+                                        label=f"📥 Excel İndir ({tarama_turu} Matrisi)",
+                                        data=get_excel(mat_pivot),
+                                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.xlsx",
+                                        key=f"trend_matris_excel_btn_{tarama_turu}"
+                                    )
+                                with c_mat_pdf:
+                                    st.download_button(
+                                        label=f"📄 PDF İndir ({tarama_turu} Matrisi)",
+                                        data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})"),
+                                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.pdf",
+                                        mime="application/pdf",
+                                        key=f"trend_matris_pdf_btn_{tarama_turu}"
+                                    )
+
+                        subtab_tr_m, subtab_tr_s, subtab_tr_k = st.tabs([
+                            "🎀 Mamografi",
+                            "🎗️ Serviks",
+                            "🧬 Kolorektal"
+                        ])
+
+                        with subtab_tr_m:
+                            render_tarama_matris_ve_degisim("Mamografi")
+                        with subtab_tr_s:
+                            render_tarama_matris_ve_degisim("Serviks")
+                        with subtab_tr_k:
+                            render_tarama_matris_ve_degisim("Kolorektal")
 
             with tab6:
                 st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
