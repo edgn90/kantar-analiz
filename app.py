@@ -8,7 +8,6 @@ import zipfile
 import urllib.request
 import ssl
 import re
-import math
 from datetime import datetime
 import plotly.express as px
 from PIL import Image, ImageDraw, ImageFont
@@ -66,17 +65,6 @@ def normalize_tr_text(text):
         'Ç': 'c', 'ç': 'c',
     })
     return s.translate(tr_map).lower()
-
-
-def _tr_upper(text):
-    s = str(text)
-    tr_up_map = str.maketrans({
-        'i': 'İ', 'ı': 'I',
-        'ş': 'Ş', 'ğ': 'Ğ',
-        'ü': 'Ü', 'ö': 'Ö',
-        'ç': 'Ç',
-    })
-    return s.translate(tr_up_map).upper()
 
 
 def _tr_title_district(val):
@@ -298,23 +286,99 @@ def setup_fonts():
         return False, ""
 
 
-def _image_bytes_to_png_base64(raw_bytes):
+def _trim_vertical_whitespace(img_rgba, pad=8):
     """
-    Görseli xhtml2pdf ile %100 uyumlu PNG formatına dönüştürüp base64 string olarak döndürür.
+    Tam A4 sayfa boyutunda (ör. 1387x1961) kaydedilmiş antet görsellerindeki
+    alt/üst boş şeffaf veya beyaz alanları otomatik kırpar; yatay genişliği korur.
     """
     try:
-        img = Image.open(io.BytesIO(raw_bytes))
-        if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
-            bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
-            img = Image.alpha_composite(bg, img).convert("RGB")
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
+        w, h = img_rgba.size
+        alpha = img_rgba.getchannel("A")
+        r_ch, g_ch, b_ch = img_rgba.split()[:3]
+
+        visible_rows = []
+        alpha_data = alpha.load()
+        r_data = r_ch.load()
+        g_data = g_ch.load()
+        b_data = b_ch.load()
+
+        for y in range(h):
+            row_has_content = False
+            for x in range(0, w, 2):
+                if alpha_data[x, y] > 12:
+                    if r_data[x, y] < 250 or g_data[x, y] < 250 or b_data[x, y] < 250:
+                        row_has_content = True
+                        break
+            if row_has_content:
+                visible_rows.append(y)
+
+        if not visible_rows:
+            return img_rgba
+
+        y_min = max(0, min(visible_rows) - pad)
+        y_max = min(h, max(visible_rows) + pad + 1)
+        if y_max - y_min >= 20:
+            return img_rgba.crop((0, y_min, w, y_max))
+        return img_rgba
+    except Exception:
+        return img_rgba
+
+
+def _image_bytes_to_png_base64(raw_bytes, auto_crop_vertical=False):
+    """
+    Görseli xhtml2pdf ile %100 uyumlu RGB PNG formatına dönüştürüp base64 string olarak döndürür.
+    auto_crop_vertical=True ise tam sayfa antet görsellerindeki boş alt/üst alanı otomatik kırpar.
+    """
+    try:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+        if auto_crop_vertical:
+            img = _trim_vertical_whitespace(img, pad=8)
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        img_rgb = Image.alpha_composite(bg, img).convert("RGB")
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        img_rgb.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("utf-8")
     except Exception:
         return None
+
+
+@st.cache_data
+def _load_local_image_base64(path, mtime, auto_crop_vertical=False):
+    try:
+        with open(path, "rb") as f:
+            return _image_bytes_to_png_base64(f.read(), auto_crop_vertical=auto_crop_vertical)
+    except Exception:
+        return None
+
+
+def get_ust_bilgi_base64(uploaded_ust_bilgi=None):
+    """
+    Önce kenar çubuğundan yüklenen üst antet görselini, yoksa proje (GitHub) klasöründeki
+    ust_bilgi.png (veya yüklenen antet görseli) dosyasını okur ve boş alt alanı kırparak hazırlar.
+    """
+    if uploaded_ust_bilgi is not None:
+        try:
+            b64 = _image_bytes_to_png_base64(uploaded_ust_bilgi.getvalue(), auto_crop_vertical=True)
+            if b64:
+                return b64
+        except Exception:
+            pass
+
+    candidate_files = [
+        "ust_bilgi.png",
+        "ust_bilgi.jpg",
+        "ust_bilgi.jpeg",
+        "ust_bilgi_2.png",
+        "Code_Generated_Image (6).png",
+        "extracted_image1.png",
+        "bnt3.png",
+    ]
+    for fname in candidate_files:
+        if os.path.isfile(fname):
+            b64 = _load_local_image_base64(fname, os.path.getmtime(fname), auto_crop_vertical=True)
+            if b64:
+                return b64
+    return None
 
 
 def get_kantar_logo_base64(uploaded_logo=None):
@@ -323,7 +387,7 @@ def get_kantar_logo_base64(uploaded_logo=None):
     """
     if uploaded_logo is not None:
         try:
-            b64 = _image_bytes_to_png_base64(uploaded_logo.getvalue())
+            b64 = _image_bytes_to_png_base64(uploaded_logo.getvalue(), auto_crop_vertical=False)
             if b64:
                 return b64
         except Exception:
@@ -338,127 +402,83 @@ def get_kantar_logo_base64(uploaded_logo=None):
         "ChatGPT Görseli 16 Kas 2026 16_48_14.png",
     ]
     for fname in candidate_files:
-        if os.path.exists(fname):
-            try:
-                with open(fname, "rb") as f:
-                    b64 = _image_bytes_to_png_base64(f.read())
-                if b64:
-                    return b64
-            except Exception:
-                continue
+        if os.path.isfile(fname):
+            b64 = _load_local_image_base64(fname, os.path.getmtime(fname), auto_crop_vertical=False)
+            if b64:
+                return b64
     return None
 
 
-def _render_default_ust_bilgi_png_base64():
+def _build_bilgi_notu_header_html(
+    ust_bilgi_b64,
+    logo_b64,
+    baslik_text,
+    aylar_str,
+    ek_bilgi_str="",
+    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+):
     """
-    Taslaktaki kurumsal üst bilgi görüntüsünü (T.C. Sağlık Bakanlığı logosu,
-    T.C. SAĞLIK BAKANLIĞI / İSTANBUL İL SAĞLIK MÜDÜRLÜĞÜ / Halk Sağlığı Hizmetleri Başkanlığı
-    ve İstanbul İl Sağlık Müdürlüğü amblemi) yüksek çözünürlüklü PNG olarak üretir.
+    Proje klasöründe ust_bilgi.png varsa resmi T.C. Sağlık Bakanlığı İstanbul İl Sağlık Müdürlüğü
+    BİLGİ NOTU üst antetini ve künye tablosunu üretir; yoksa standart başlık düzenine döner.
     """
-    w, h = 1600, 230
-    img = Image.new("RGB", (w, h), (255, 255, 255))
-    draw = ImageDraw.Draw(img)
+    bugun_str = datetime.now().strftime("%d.%m.%Y")
+    konu_metni = f"{baslik_text} (Dönem: {aylar_str})"
 
-    reg_path, bold_path = get_turkish_font_paths()
-    try:
-        f_ministry = ImageFont.truetype(bold_path, 34) if bold_path else ImageFont.load_default()
-        f_directorate = ImageFont.truetype(bold_path, 42) if bold_path else ImageFont.load_default()
-        f_dept = ImageFont.truetype(reg_path, 31) if reg_path else ImageFont.load_default()
-        f_seal = ImageFont.truetype(bold_path, 13) if bold_path else ImageFont.load_default()
-    except Exception:
-        f_ministry = f_directorate = f_dept = f_seal = ImageFont.load_default()
+    if ust_bilgi_b64:
+        alt_not_html = (
+            f"<div class='header-info' style='margin-top: 2px; margin-bottom: 10px;'>{ek_bilgi_str}</div>"
+            if ek_bilgi_str else ""
+        )
+        return f"""
+        <div class="antet-banner-box">
+            <img src="data:image/png;base64,{ust_bilgi_b64}" width="538" />
+        </div>
+        <table class="bilgi-notu-kunye">
+            <tr>
+                <td class="kunye-etiket" width="24%">Hazırlanma Tarihi:</td>
+                <td class="kunye-deger" width="76%">{bugun_str}</td>
+            </tr>
+            <tr>
+                <td class="kunye-etiket">Hazırlayan Birim:</td>
+                <td class="kunye-deger">{hazirlayan_birim}</td>
+            </tr>
+            <tr>
+                <td class="kunye-etiket">Sunulacak Makam:</td>
+                <td class="kunye-deger">{sunulacak_makam}</td>
+            </tr>
+            <tr>
+                <td class="kunye-etiket">Konu:</td>
+                <td class="kunye-deger"><b>{konu_metni}</b></td>
+            </tr>
+        </table>
+        {alt_not_html}
+        """
 
-    # Sol: T.C. Sağlık Bakanlığı Amblemi
-    lcx, lcy = 145, 112
-    red_sb = (204, 18, 42)
-    for deg in range(0, 360, 30):
-        rad = math.radians(deg)
-        rad_l = math.radians(deg - 9)
-        rad_r = math.radians(deg + 9)
-        p_tip = (lcx + 86 * math.cos(rad), lcy + 86 * math.sin(rad))
-        p_b1 = (lcx + 62 * math.cos(rad_l), lcy + 62 * math.sin(rad_l))
-        p_b2 = (lcx + 62 * math.cos(rad_r), lcy + 62 * math.sin(rad_r))
-        draw.polygon([p_tip, p_b1, p_b2], fill=red_sb)
+    alt_bilgi = f"<b>Kapsanan Aylar:</b> {aylar_str}"
+    if ek_bilgi_str:
+        alt_bilgi += f" | {ek_bilgi_str}"
 
-    draw.ellipse([lcx - 56, lcy - 56, lcx + 56, lcy + 56], fill=(255, 255, 255), outline=red_sb, width=4)
-    # Hilal
-    draw.ellipse([lcx - 32, lcy - 30, lcx + 28, lcy + 30], fill=red_sb)
-    draw.ellipse([lcx - 16, lcy - 23, lcx + 32, lcy + 23], fill=(255, 255, 255))
-    # Yıldız
-    scx, scy = lcx + 22, lcy
-    star_pts = []
-    for i in range(10):
-        ang = math.radians(-90 + i * 36)
-        r = 12 if i % 2 == 0 else 5
-        star_pts.append((scx + r * math.cos(ang), scy + r * math.sin(ang)))
-    draw.polygon(star_pts, fill=red_sb)
+    if logo_b64:
+        return f"""
+        <table class="top-header-table">
+            <tr>
+                <td width="18%" style="border: none;"></td>
+                <td width="64%" style="border: none; text-align: center; vertical-align: middle;">
+                    <h1 style="margin: 0 0 4px 0;">{baslik_text}</h1>
+                    <div class="header-info" style="margin: 0;">{alt_bilgi}</div>
+                </td>
+                <td width="18%" style="border: none; text-align: right; vertical-align: top; padding: 0;">
+                    <img src="data:image/png;base64,{logo_b64}" width="105" />
+                </td>
+            </tr>
+        </table>
+        """
 
-    # Orta: Kurumsal Başlık Metinleri
-    draw.text((w // 2, 52), "T.C. SAĞLIK BAKANLIĞI", fill=red_sb, font=f_ministry, anchor="mm")
-    draw.text((w // 2, 108), "İSTANBUL İL SAĞLIK MÜDÜRLÜĞÜ", fill=(15, 44, 89), font=f_directorate, anchor="mm")
-    draw.text((w // 2, 162), "Halk Sağlığı Hizmetleri Başkanlığı", fill=(51, 65, 85), font=f_dept, anchor="mm")
-
-    # Sağ: İstanbul İl Sağlık Müdürlüğü Dairesel Amblemi
-    rcx, rcy = w - 145, 112
-    navy_ism = (12, 45, 92)
-    teal_ism = (0, 128, 168)
-    gold_ism = (198, 152, 58)
-    draw.ellipse([rcx - 82, rcy - 82, rcx + 82, rcy + 82], fill=(255, 255, 255), outline=navy_ism, width=5)
-    draw.ellipse([rcx - 72, rcy - 72, rcx + 72, rcy + 72], outline=gold_ism, width=3)
-    draw.ellipse([rcx - 54, rcy - 54, rcx + 54, rcy + 54], fill=teal_ism, outline=navy_ism, width=2)
-    # Stilize Boğaz Köprüsü ve Hilal motifi
-    draw.arc([rcx - 42, rcy - 22, rcx + 42, rcy + 34], start=190, end=350, fill=(255, 255, 255), width=4)
-    draw.line([(rcx - 20, rcy - 24), (rcx - 20, rcy + 18)], fill=(255, 255, 255), width=4)
-    draw.line([(rcx + 20, rcy - 24), (rcx + 20, rcy + 18)], fill=(255, 255, 255), width=4)
-    draw.line([(rcx - 44, rcy + 14), (rcx + 44, rcy + 14)], fill=gold_ism, width=4)
-    draw.text((rcx, rcy - 62), "İSTANBUL", fill=navy_ism, font=f_seal, anchor="mm")
-    draw.text((rcx, rcy + 62), "SAĞLIK", fill=navy_ism, font=f_seal, anchor="mm")
-
-    # Alt Ayırıcı Çizgi
-    draw.line([(20, h - 8), (w - 20, h - 8)], fill=(203, 213, 225), width=3)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
-
-
-def get_ust_bilgi_base64(uploaded_header=None):
+    return f"""
+    <h1>{baslik_text}</h1>
+    <div class="header-info">{alt_bilgi}</div>
     """
-    İlk sayfada yer alacak kurumsal üst bilgi görüntüsünü döndürür:
-    1) Kenar çubuğundan yüklenen üst bilgi görseli varsa onu kullanır.
-    2) Proje klasöründe ust_bilgi / antet / header görseli varsa onu kullanır.
-    3) Yoksa taslaktaki kurumsal üst bilgi görüntüsünü otomatik üretir.
-    """
-    if uploaded_header is not None:
-        try:
-            b64 = _image_bytes_to_png_base64(uploaded_header.getvalue())
-            if b64:
-                return b64
-        except Exception:
-            pass
-
-    candidate_headers = [
-        "ust_bilgi.png",
-        "ust_bilgi.jpg",
-        "ust_bilgi.jpeg",
-        "antet.png",
-        "antet.jpg",
-        "antet.jpeg",
-        "header.png",
-        "header.jpg",
-        "header.jpeg",
-    ]
-    for fname in candidate_headers:
-        if os.path.exists(fname):
-            try:
-                with open(fname, "rb") as f:
-                    b64 = _image_bytes_to_png_base64(f.read())
-                if b64:
-                    return b64
-            except Exception:
-                continue
-
-    return _render_default_ust_bilgi_png_base64()
 
 
 def _mapping_file_priority(path):
@@ -702,9 +722,13 @@ def get_excel(df):
     return output.getvalue()
 
 
-def get_pdf(df, title):
+def get_pdf(df, title, ust_bilgi_b64=None):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
+    antet_html = (
+        f"<div style='text-align: center; margin-bottom: 8px;'><img src='data:image/png;base64,{ust_bilgi_b64}' width='535' /></div>"
+        if ust_bilgi_b64 else ""
+    )
     
     html_content = f"""
     <!DOCTYPE html>
@@ -722,6 +746,7 @@ def get_pdf(df, title):
     </style>
     </head>
     <body>
+        {antet_html}
         <h2>{title}</h2>
         {df.to_html(index=False)}
     </body>
@@ -862,135 +887,6 @@ def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
-def _create_istanbul_baraj_chart_pillow_base64(tarama_turleri, gecenler, kalanlar, toplam_ilce):
-    reg_path, bold_path = get_turkish_font_paths()
-    width, height = 1000, 420
-    img = Image.new("RGB", (width, height), (255, 255, 255))
-    draw = ImageDraw.Draw(img)
-    try:
-        title_font = ImageFont.truetype(bold_path, 18) if bold_path else ImageFont.load_default()
-        label_font = ImageFont.truetype(bold_path, 14) if bold_path else ImageFont.load_default()
-        small_font = ImageFont.truetype(reg_path, 12) if reg_path else ImageFont.load_default()
-    except Exception:
-        title_font = label_font = small_font = ImageFont.load_default()
-
-    draw.text(
-        (width // 2, 26),
-        f"İstanbul Geneli ({toplam_ilce} İlçe) - %70 Hedef Barajını Geçen / Kalan İlçe Sayıları",
-        fill=(44, 62, 80),
-        font=title_font,
-        anchor="mm"
-    )
-
-    plot_x0, plot_x1 = 110, width - 80
-    plot_y0, plot_y1 = 75, height - 75
-    plot_h = plot_y1 - plot_y0
-    max_y = max(toplam_ilce + 5, max(gecenler + kalanlar + [10]))
-
-    for tick in range(0, int(max_y) + 1, 10):
-        gy = plot_y1 - int((tick / max_y) * plot_h)
-        draw.line([(plot_x0, gy), (plot_x1, gy)], fill=(230, 230, 230), width=1)
-        draw.text((plot_x0 - 12, gy), str(tick), fill=(100, 100, 100), font=small_font, anchor="rm")
-
-    group_w = (plot_x1 - plot_x0) // len(tarama_turleri)
-    bar_w = 68
-    for idx, t in enumerate(tarama_turleri):
-        cx = plot_x0 + idx * group_w + group_w // 2
-        g_val = gecenler[idx]
-        k_val = kalanlar[idx]
-
-        gh = int((g_val / max_y) * plot_h)
-        kh = int((k_val / max_y) * plot_h)
-
-        draw.rectangle([cx - bar_w - 6, plot_y1 - gh, cx - 6, plot_y1], fill=(39, 174, 96))
-        g_pct = (g_val / toplam_ilce * 100) if toplam_ilce > 0 else 0
-        draw.text((cx - bar_w // 2 - 6, plot_y1 - gh - 12), f"{g_val} (%{g_pct:.1f})", fill=(30, 132, 73), font=small_font, anchor="mm")
-
-        draw.rectangle([cx + 6, plot_y1 - kh, cx + bar_w + 6, plot_y1], fill=(192, 57, 43))
-        k_pct = (k_val / toplam_ilce * 100) if toplam_ilce > 0 else 0
-        draw.text((cx + bar_w // 2 + 6, plot_y1 - kh - 12), f"{k_val} (%{k_pct:.1f})", fill=(146, 43, 33), font=small_font, anchor="mm")
-
-        draw.text((cx, plot_y1 + 22), t, fill=(44, 62, 80), font=label_font, anchor="mm")
-
-    draw.rectangle([240, height - 32, 258, height - 16], fill=(39, 174, 96))
-    draw.text((266, height - 24), "%70 Barajını Geçen İlçe", fill=(44, 62, 80), font=small_font, anchor="lm")
-    draw.rectangle([520, height - 32, 538, height - 16], fill=(192, 57, 43))
-    draw.text((546, height - 24), "%70 Altında Kalan İlçe", fill=(44, 62, 80), font=small_font, anchor="lm")
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
-
-
-def create_istanbul_baraj_chart_base64(ilce_ozet_df):
-    """
-    3 tarama türünde %70 hedef barajını geçen ve altında kalan ilçe sayılarını
-    karşılaştırmalı grafik olarak üretir.
-    """
-    if ilce_ozet_df.empty:
-        return None
-
-    tarama_turleri = ['Mamografi', 'Serviks', 'Kolorektal']
-    gecenler = [safe_int((ilce_ozet_df[f'{t} Oranı'] >= 70.0).sum()) for t in tarama_turleri]
-    kalanlar = [safe_int((ilce_ozet_df[f'{t} Oranı'] < 70.0).sum()) for t in tarama_turleri]
-    toplam_ilce = len(ilce_ozet_df)
-
-    if not HAS_MATPLOTLIB:
-        return _create_istanbul_baraj_chart_pillow_base64(tarama_turleri, gecenler, kalanlar, toplam_ilce)
-
-    fig, ax = plt.subplots(figsize=(7.8, 2.75), dpi=150)
-    x_pos = list(range(len(tarama_turleri)))
-    bar_width = 0.34
-
-    bars_gecen = ax.bar([x - bar_width / 2 for x in x_pos], gecenler, width=bar_width, label='%70 Barajını Geçen İlçe', color='#27ae60')
-    bars_kalan = ax.bar([x + bar_width / 2 for x in x_pos], kalanlar, width=bar_width, label='%70 Altında Kalan İlçe', color='#c0392b')
-
-    ax.set_xticks(x_pos)
-    ax.set_xticklabels(tarama_turleri, fontsize=9.5, fontweight='bold')
-    ax.set_ylabel('İlçe Sayısı', fontsize=8.5)
-    ax.set_ylim(0, max(toplam_ilce + 7, max(gecenler + kalanlar) + 8))
-    ax.set_title(f"İstanbul Geneli ({toplam_ilce} İlçe) - Tarama Türlerine Göre %70 Hedef Barajı Durumu", fontsize=10, fontweight='bold', pad=8)
-    ax.grid(axis='y', linestyle=':', alpha=0.5)
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
-
-    for bar in bars_gecen:
-        h = safe_int(bar.get_height())
-        pct = (h / toplam_ilce * 100) if toplam_ilce > 0 else 0
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            h + 0.6,
-            f"{h} İlçe (%{pct:.1f})",
-            ha='center',
-            va='bottom',
-            fontsize=8,
-            fontweight='bold',
-            color='#1e8449'
-        )
-
-    for bar in bars_kalan:
-        h = safe_int(bar.get_height())
-        pct = (h / toplam_ilce * 100) if toplam_ilce > 0 else 0
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            h + 0.6,
-            f"{h} İlçe (%{pct:.1f})",
-            ha='center',
-            va='bottom',
-            fontsize=8,
-            fontweight='bold',
-            color='#922b21'
-        )
-
-    ax.legend(loc='upper right', fontsize=8, frameon=True)
-    plt.tight_layout()
-
-    buf = io.BytesIO()
-    fig.savefig(buf, format='png', bbox_inches='tight')
-    plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode('utf-8')
-
-
 def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     """
     Tüm İstanbul ilçelerinin ilgili tarama türündeki il sıralamasını ve oranlarını
@@ -1049,65 +945,24 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
-def _build_first_page_header_and_meta_html(rapor_baslik_ust, kapsanan_donem_metni, ust_bilgi_b64=None):
+def get_istanbul_yonetici_ozeti_pdf(
+    df,
+    secilen_aylar,
+    logo_b64=None,
+    ust_bilgi_b64=None,
+    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+):
     """
-    Taslak şablondaki ilk sayfa üst bilgi görüntüsü, ana rapor başlığı ve
-    resmi künye kutusunu (Hazırlayan Birim, Hazırlanma Tarihi, Sunulacak Makam, Konu)
-    oluşturur.
-    """
-    bugun_str = datetime.now().strftime("%d.%m.%Y")
-    banner_b64 = ust_bilgi_b64 or get_ust_bilgi_base64()
-
-    ust_bilgi_html = f"""
-    <div class="ust-bilgi-banner">
-        <img src="data:image/png;base64,{banner_b64}" width="535" />
-    </div>
-    """ if banner_b64 else ""
-
-    return f"""
-    {ust_bilgi_html}
-
-    <div class="report-title-block">
-        <h1>{rapor_baslik_ust}</h1>
-        <div class="header-info">{kapsanan_donem_metni}</div>
-    </div>
-
-    <table class="meta-box-table">
-        <tr>
-            <td width="54%" class="meta-cell">
-                <span class="meta-label">Hazırlayan Birim:</span>
-                <span class="meta-val">Kanser Tarama ve Önleme Programları Birimi</span>
-            </td>
-            <td width="46%" class="meta-cell">
-                <span class="meta-label">Hazırlanma Tarihi:</span>
-                <span class="meta-val">{bugun_str}</span>
-            </td>
-        </tr>
-        <tr>
-            <td width="54%" class="meta-cell">
-                <span class="meta-label">Sunulacak Makam:</span>
-                <span class="meta-val">Müdürlük Makamına</span>
-            </td>
-            <td width="46%" class="meta-cell">
-                <span class="meta-label">Konu:</span>
-                <span class="meta-val">Kanser Taramaları</span>
-            </td>
-        </tr>
-    </table>
-    """
-
-
-def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_b64=None):
-    """
-    Tüm İstanbul ilçelerinin 3 tarama türündeki oranlarını, il sıralamalarını ve
-    %70 barajını geçen/kalan ilçe sayılarını grafiklerle özetleyen Yönetici Özeti PDF'i üretir.
+    Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
+    geçen ilçe özetini, il sıralaması grafiklerini ve karşılaştırmalı ilçe sıralama tablosunu
+    içeren Yönetici Özeti PDF'i üretir.
     """
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
 
     sirali_aylar = sort_month_labels(secilen_aylar)
-    temiz_aylar = [re.sub(r'\.(xlsx|xls)$', '', str(a), flags=re.IGNORECASE).strip() for a in sirali_aylar]
-    aylar_str = ", ".join(temiz_aylar)
+    aylar_str = ", ".join(sirali_aylar)
 
     df_ilceler = df[df['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
     if df_ilceler.empty:
@@ -1149,14 +1004,11 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_
         return f"<b>%{oran:.2f}</b>"
 
     ozet_kartlar = {}
+    baraj_ozet_satirlar = ""
     for t in ['Mamografi', 'Serviks', 'Kolorektal']:
         top_ger = safe_int(df[f'{t} Gereken'].sum())
         top_yap = safe_int(df[f'{t} Yapılan'].sum())
         il_oran = (top_yap / top_ger * 100) if top_ger > 0 else 0.0
-        gecen = safe_int((ilce_grup[f'{t} Oranı'] >= 70.0).sum())
-        kalan = safe_int((ilce_grup[f'{t} Oranı'] < 70.0).sum())
-        gecen_yuzde = (gecen / toplam_ilce_sayisi * 100) if toplam_ilce_sayisi > 0 else 0.0
-        kalan_yuzde = (kalan / toplam_ilce_sayisi * 100) if toplam_ilce_sayisi > 0 else 0.0
 
         sirali_t = ilce_grup.sort_values(by=[f'{t} Oranı', 'İlçe'], ascending=[False, True]).reset_index(drop=True)
         en_iyi_ad = sirali_t.iloc[0]['İlçe'] if not sirali_t.empty else "-"
@@ -1164,28 +1016,60 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_
         en_dusuk_ad = sirali_t.iloc[-1]['İlçe'] if not sirali_t.empty else "-"
         en_dusuk_oran = float(sirali_t.iloc[-1][f'{t} Oranı']) if not sirali_t.empty else 0.0
 
+        gecen_df = sirali_t[sirali_t[f'{t} Oranı'] >= 70.0]
+        gecen_sayi = len(gecen_df)
+        kalan_sayi = max(0, toplam_ilce_sayisi - gecen_sayi)
+        gecen_ilceler_str = (
+            ", ".join([f"{r['İlçe']} (%{r[f'{t} Oranı']:.1f})" for _, r in gecen_df.iterrows()])
+            if not gecen_df.empty else "Hedef barajını geçen ilçe bulunmamaktadır."
+        )
+
         ozet_kartlar[t] = {
             'top_ger': f"{top_ger:,}".replace(",", "."),
             'top_yap': f"{top_yap:,}".replace(",", "."),
             'il_oran_html': format_oran_exec(il_oran),
-            'gecen': gecen,
-            'kalan': kalan,
-            'gecen_yuzde': gecen_yuzde,
-            'kalan_yuzde': kalan_yuzde,
+            'gecen_sayi': gecen_sayi,
+            'kalan_sayi': kalan_sayi,
             'en_iyi': f"{en_iyi_ad} (%{en_iyi_oran:.2f})",
             'en_dusuk': f"{en_dusuk_ad} (%{en_dusuk_oran:.2f})",
         }
 
-    ilk_sayfa_ust_html = _build_first_page_header_and_meta_html(
-        rapor_baslik_ust="İSTANBUL İL GENELİ KAN-TAR YÖNETİCİ ÖZETİ RAPORU",
-        kapsanan_donem_metni=f"<b>Kapsanan Dönem:</b> {aylar_str} &nbsp;|&nbsp; <b>Değerlendirilen İlçe:</b> {toplam_ilce_sayisi}",
-        ust_bilgi_b64=ust_bilgi_b64,
-    )
+        baraj_ozet_satirlar += f"""
+        <tr>
+            <td class="left-align"><b>{t}</b></td>
+            <td style="color: #1e8449; font-weight: bold;">{gecen_sayi} / {toplam_ilce_sayisi}</td>
+            <td style="color: #c0392b; font-weight: bold;">{kalan_sayi}</td>
+            <td class="left-align" style="font-size: 7.8px; line-height: 1.35;">{gecen_ilceler_str}</td>
+        </tr>
+        """
 
-    baraj_chart_b64 = create_istanbul_baraj_chart_base64(ilce_grup)
-    baraj_chart_html = (
-        f'<div class="chart-box"><img src="data:image/png;base64,{baraj_chart_b64}" width="515" /></div>'
-        if baraj_chart_b64 else ""
+    uc_tarama_gecen = ilce_grup[ilce_grup['Gecilen Baraj Sayisi'] == 3]['İlçe'].tolist()
+    uc_tarama_str = ", ".join(uc_tarama_gecen) if uc_tarama_gecen else "Henüz 3 taramada birden %70 barajını geçen ilçe bulunmamaktadır."
+
+    baraj_bolumu_html = f"""
+    <h2>2. %70 Hedef Barajı Özeti</h2>
+    <div class="legend-note">
+        <b>3 Taramada Birden %70 Barajını Geçen İlçeler ({len(uc_tarama_gecen)} İlçe):</b> {uc_tarama_str}
+    </div>
+    <table>
+        <tr>
+            <th class="left-align" width="14%">Tarama Türü</th>
+            <th width="13%">%70 Üstü İlçe</th>
+            <th width="13%">%70 Altı İlçe</th>
+            <th class="left-align" width="60%">%70 Hedef Barajını Geçen İlçeler ve Oranları</th>
+        </tr>
+        {baraj_ozet_satirlar}
+    </table>
+    """
+
+    ust_baslik_html = _build_bilgi_notu_header_html(
+        ust_bilgi_b64=ust_bilgi_b64,
+        logo_b64=logo_b64,
+        baslik_text="İstanbul İl Geneli KAN-TAR Yönetici Özeti Raporu",
+        aylar_str=aylar_str,
+        ek_bilgi_str=f"<b>Değerlendirilen İlçe:</b> {toplam_ilce_sayisi}",
+        hazirlayan_birim=hazirlayan_birim,
+        sunulacak_makam=sunulacak_makam,
     )
 
     ranking_charts_html = ""
@@ -1235,46 +1119,31 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_
     <meta charset="UTF-8">
     <style>
         {font_face_css}
-        @page {{ size: A4; margin: 0.85cm; }}
-        body {{ font-family: {font_family}; font-size: 9.5px; color: #1e293b; }}
-        .ust-bilgi-banner {{ text-align: center; margin-bottom: 6px; }}
-        .report-title-block {{ text-align: center; margin-top: 4px; margin-bottom: 8px; }}
-        h1 {{ text-align: center; color: #0f2c59; font-size: 15.5px; margin: 0 0 3px 0; font-family: {font_family}; letter-spacing: 0.2px; }}
-        .header-info {{ text-align: center; font-size: 10px; margin: 0; color: #475569; font-family: {font_family}; }}
-        .meta-box-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; background-color: #f8fafc; }}
-        .meta-box-table td.meta-cell {{
-            border: 1px solid #cbd5e1;
-            padding: 5.5px 9px;
-            text-align: left;
-            font-size: 9px;
-            color: #1e293b;
-            background-color: #f8fafc;
-        }}
-        .meta-label {{ font-weight: bold; color: #0f2c59; }}
-        .meta-val {{ color: #334155; }}
-        h2 {{
-            color: #0f2c59;
-            font-size: 11.8px;
-            border-bottom: 1.5px solid #0f2c59;
-            padding-bottom: 3px;
-            margin-top: 10px;
-            margin-bottom: 7px;
-            font-family: {font_family};
-        }}
+        @page {{ size: A4; margin: 0.9cm; }}
+        body {{ font-family: {font_family}; font-size: 9.5px; color: #333; }}
+        .antet-banner-box {{ text-align: center; margin-bottom: 6px; }}
+        .bilgi-notu-kunye {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
+        .bilgi-notu-kunye td {{ border: 1px solid #d5d8dc; padding: 4px 7px; font-size: 8.5px; font-family: {font_family}; }}
+        .bilgi-notu-kunye .kunye-etiket {{ font-weight: bold; text-align: left; background-color: #f8f9fa; color: #2c3e50; }}
+        .bilgi-notu-kunye .kunye-deger {{ text-align: left; color: #222; }}
+        .top-header-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
+        h1 {{ text-align: center; color: #2c3e50; font-size: 16px; margin-bottom: 4px; font-family: {font_family}; }}
+        .header-info {{ text-align: center; font-size: 10.5px; margin-bottom: 14px; color: #7f8c8d; font-family: {font_family}; }}
+        h2 {{ color: #2c3e50; font-size: 12.5px; border-bottom: 1.5px solid #34495e; padding-bottom: 3px; margin-top: 14px; margin-bottom: 8px; font-family: {font_family}; }}
         table {{ border-collapse: collapse; width: 100%; margin-bottom: 8px; }}
         th, td {{ border: 1px solid #bdc3c7; padding: 3.5px 3px; font-size: 8px; font-family: {font_family}; text-align: center; }}
         th {{ background-color: #ecf0f1; font-weight: bold; }}
         .left-align {{ text-align: left; padding-left: 5px; }}
-        .summary-table th {{ background-color: #1b365d; color: white; font-size: 10px; padding: 5.5px; border-color: #1b365d; }}
-        .summary-table td {{ font-size: 9px; padding: 6.5px; line-height: 1.42; background-color: #f8fafc; border-color: #cbd5e1; }}
-        .chart-box {{ text-align: center; margin-top: 5px; margin-bottom: 8px; }}
+        .summary-table th {{ background-color: #2c3e50; color: white; font-size: 10.5px; padding: 6px; }}
+        .summary-table td {{ font-size: 9.5px; padding: 7px; line-height: 1.45; background-color: #f9fbfc; }}
+        .chart-box {{ text-align: center; margin-top: 6px; margin-bottom: 10px; }}
         .legend-note {{ font-size: 8px; color: #555; margin-bottom: 6px; }}
     </style>
     </head>
     <body>
-        {ilk_sayfa_ust_html}
+        {ust_baslik_html}
 
-        <h2>1. İstanbul İl Geneli Performans ve %70 Hedef Barajı Özeti</h2>
+        <h2>1. İstanbul İl Geneli Genel Performans Özeti</h2>
         <table class="summary-table">
             <tr>
                 <th width="33.3%">Mamografi Taraması</th>
@@ -1283,37 +1152,32 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_
             </tr>
             <tr>
                 <td>
-                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Mamografi']['il_oran_html']}</div>
+                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Mamografi']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Mamografi']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Mamografi']['top_yap']}</b></div>
-                    <div style="margin-top: 4px; color: #1e8449;"><b>%70 Barajını Geçen:</b> {ozet_kartlar['Mamografi']['gecen']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Mamografi']['gecen_yuzde']:.1f})</div>
-                    <div style="color: #c0392b;"><b>%70 Altında Kalan:</b> {ozet_kartlar['Mamografi']['kalan']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Mamografi']['kalan_yuzde']:.1f})</div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #475569;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Mamografi']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
+                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
                 </td>
                 <td>
-                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
+                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Serviks']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Serviks']['top_yap']}</b></div>
-                    <div style="margin-top: 4px; color: #1e8449;"><b>%70 Barajını Geçen:</b> {ozet_kartlar['Serviks']['gecen']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Serviks']['gecen_yuzde']:.1f})</div>
-                    <div style="color: #c0392b;"><b>%70 Altında Kalan:</b> {ozet_kartlar['Serviks']['kalan']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Serviks']['kalan_yuzde']:.1f})</div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #475569;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Serviks']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
+                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
                 </td>
                 <td>
-                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
+                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Kolorektal']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Kolorektal']['top_yap']}</b></div>
-                    <div style="margin-top: 4px; color: #1e8449;"><b>%70 Barajını Geçen:</b> {ozet_kartlar['Kolorektal']['gecen']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Kolorektal']['gecen_yuzde']:.1f})</div>
-                    <div style="color: #c0392b;"><b>%70 Altında Kalan:</b> {ozet_kartlar['Kolorektal']['kalan']} / {toplam_ilce_sayisi} İlçe (%{ozet_kartlar['Kolorektal']['kalan_yuzde']:.1f})</div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #475569;">En Yüksek: <b>{ozet_kartlar['Kolorektal']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Kolorektal']['en_dusuk']}</b></div>
+                    <div>%70 Barajını Geçen: <b>{ozet_kartlar['Kolorektal']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
+                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Kolorektal']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Kolorektal']['en_dusuk']}</b></div>
                 </td>
             </tr>
         </table>
 
-        {baraj_chart_html}
+        {baraj_bolumu_html}
 
-        <pdf:nextpage />
-
-        <h2>2. Tarama Türlerine Göre Tüm İlçelerin İl Sıralaması Grafikleri</h2>
+        <h2>3. Tarama Türlerine Göre Tüm İlçelerin İl Sıralaması Grafikleri</h2>
         {ranking_charts_html}
 
-        <h2>3. Tüm İlçelerin Karşılaştırmalı Başarı Oranları ve İl Sıralamaları</h2>
+        <h2>4. Tüm İlçelerin Karşılaştırmalı Başarı Oranları ve İl Sıralamaları</h2>
         <div class="legend-note">
             <b>Renk Göstergesi:</b> <span style="color: #1e8449; font-weight: bold;">Yeşil (%70 ve üzeri - Bakanlık Hedefi Üstü)</span> |
             <b>Siyah (%50 - %69,99)</b> |
@@ -1351,13 +1215,20 @@ def get_istanbul_yonetici_ozeti_pdf(df, secilen_aylar, logo_b64=None, ust_bilgi_
     return pdf_buffer.getvalue()
 
 
-def get_ilce_rapor_pdf(df, secilen_ilce, secilen_aylar, logo_b64=None, ust_bilgi_b64=None):
+def get_ilce_rapor_pdf(
+    df,
+    secilen_ilce,
+    secilen_aylar,
+    logo_b64=None,
+    ust_bilgi_b64=None,
+    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
     
     sirali_aylar = sort_month_labels(secilen_aylar)
-    temiz_aylar = [re.sub(r'\.(xlsx|xls)$', '', str(a), flags=re.IGNORECASE).strip() for a in sirali_aylar]
-    aylar_str = ", ".join(temiz_aylar)
+    aylar_str = ", ".join(sirali_aylar)
     
     ilce_grup = df.groupby('İlçe')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
     for t in ['Mamografi', 'Serviks', 'Kolorektal']:
@@ -1374,24 +1245,19 @@ def get_ilce_rapor_pdf(df, secilen_ilce, secilen_aylar, logo_b64=None, ust_bilgi
     def format_oran(oran):
         if pd.isna(oran) or oran in (float("inf"), float("-inf")):
             oran = 0
-        if oran >= 70.0:
-            return f"<span style='color: #1e8449; font-weight: bold;'>%{oran:.2f}</span>"
         if oran < 50.0:
-            return f"<span style='color: #c0392b; font-weight: bold;'>%{oran:.2f} (Uyarı)</span>"
-        return f"<b>%{oran:.2f}</b>"
+            return f"<span style='color: red; font-weight: bold;'>%{oran:.2f} (Uyarı)</span>"
+        return f"%{oran:.2f}"
 
-    ilk_sayfa_ust_html = _build_first_page_header_and_meta_html(
-        rapor_baslik_ust=f"{_tr_upper(secilen_ilce)} İLÇESİ KAN-TAR DEĞERLENDİRME RAPORU",
-        kapsanan_donem_metni=f"<b>Kapsanan Dönem:</b> {aylar_str}",
+    ust_baslik_html = _build_bilgi_notu_header_html(
         ust_bilgi_b64=ust_bilgi_b64,
+        logo_b64=logo_b64,
+        baslik_text=f"{secilen_ilce} İlçesi KAN-TAR Değerlendirme Raporu",
+        aylar_str=aylar_str,
+        ek_bilgi_str="",
+        hazirlayan_birim=hazirlayan_birim,
+        sunulacak_makam=sunulacak_makam,
     )
-
-    m_ilce_ger = f"{safe_int(ilce_ozet['Mamografi Gereken']):,}".replace(",", ".")
-    m_ilce_yap = f"{safe_int(ilce_ozet['Mamografi Yapılan']):,}".replace(",", ".")
-    s_ilce_ger = f"{safe_int(ilce_ozet['Serviks Gereken']):,}".replace(",", ".")
-    s_ilce_yap = f"{safe_int(ilce_ozet['Serviks Yapılan']):,}".replace(",", ".")
-    k_ilce_ger = f"{safe_int(ilce_ozet['Kolorektal Gereken']):,}".replace(",", ".")
-    k_ilce_yap = f"{safe_int(ilce_ozet['Kolorektal Yapılan']):,}".replace(",", ".")
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1400,69 +1266,42 @@ def get_ilce_rapor_pdf(df, secilen_ilce, secilen_aylar, logo_b64=None, ust_bilgi
     <meta charset="UTF-8">
     <style>
         {font_face_css}
-        @page {{ size: A4; margin: 0.85cm; }}
-        body {{ font-family: {font_family}; font-size: 9.5px; color: #1e293b; }}
-        .ust-bilgi-banner {{ text-align: center; margin-bottom: 6px; }}
-        .report-title-block {{ text-align: center; margin-top: 4px; margin-bottom: 8px; }}
-        h1 {{ text-align: center; color: #0f2c59; font-size: 15.5px; margin: 0 0 3px 0; font-family: {font_family}; letter-spacing: 0.2px; }}
-        .header-info {{ text-align: center; font-size: 10px; margin: 0; color: #475569; font-family: {font_family}; }}
-        .meta-box-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; background-color: #f8fafc; }}
-        .meta-box-table td.meta-cell {{
-            border: 1px solid #cbd5e1;
-            padding: 5.5px 9px;
-            text-align: left;
-            font-size: 9px;
-            color: #1e293b;
-            background-color: #f8fafc;
-        }}
-        .meta-label {{ font-weight: bold; color: #0f2c59; }}
-        .meta-val {{ color: #334155; }}
-        h2 {{
-            color: #0f2c59;
-            font-size: 11.8px;
-            border-bottom: 1.5px solid #0f2c59;
-            padding-bottom: 3px;
-            margin-top: 10px;
-            margin-bottom: 7px;
-            font-family: {font_family};
-        }}
+        @page {{ size: A4; margin: 1cm; }}
+        body {{ font-family: {font_family}; font-size: 10px; color: #333; }}
+        .antet-banner-box {{ text-align: center; margin-bottom: 6px; }}
+        .bilgi-notu-kunye {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
+        .bilgi-notu-kunye td {{ border: 1px solid #d5d8dc; padding: 4px 7px; font-size: 8.5px; font-family: {font_family}; }}
+        .bilgi-notu-kunye .kunye-etiket {{ font-weight: bold; text-align: left; background-color: #f8f9fa; color: #2c3e50; }}
+        .bilgi-notu-kunye .kunye-deger {{ text-align: left; color: #222; }}
+        .top-header-table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
+        h1 {{ text-align: center; color: #2c3e50; font-size: 16px; margin-bottom: 5px; font-family: {font_family}; }}
+        .header-info {{ text-align: center; font-size: 11px; margin-bottom: 20px; color: #7f8c8d; font-family: {font_family}; }}
+        h2 {{ color: #34495e; font-size: 13px; border-bottom: 1px solid #ccc; padding-bottom: 3px; margin-top: 15px; font-family: {font_family}; }}
         h3 {{ color: #16a085; font-size: 11px; margin-top: 10px; margin-bottom: 5px; font-family: {font_family}; }}
-        table {{ border-collapse: collapse; width: 100%; margin-bottom: 6px; }}
+        table {{ border-collapse: collapse; width: 100%; margin-bottom: 5px; }}
         th, td {{ border: 1px solid #bdc3c7; padding: 3px; font-size: 8.5px; font-family: {font_family}; }}
         th {{ background-color: #ecf0f1; font-weight: bold; text-align: center; }}
         td {{ text-align: center; }}
         .left-align {{ text-align: left; }}
-        .summary-table th {{ background-color: #1b365d; color: white; font-size: 10px; padding: 5.5px; border-color: #1b365d; }}
-        .summary-table td {{ font-size: 10px; padding: 7px; line-height: 1.45; background-color: #f8fafc; border-color: #cbd5e1; }}
-        .chart-box {{ text-align: center; margin-top: 6px; margin-bottom: 10px; }}
+        .summary-table th {{ background-color: #34495e; color: white; }}
+        .summary-table td {{ font-size: 11px; padding: 8px; }}
+        .chart-box {{ text-align: center; margin-top: 8px; margin-bottom: 12px; }}
     </style>
     </head>
     <body>
-        {ilk_sayfa_ust_html}
+        {ust_baslik_html}
         
         <h2>1. İlçe Genel Durumu ve İstanbul Sıralaması</h2>
         <table class="summary-table">
             <tr>
-                <th width="33.3%">Mamografi Taraması</th>
-                <th width="33.3%">Serviks Taraması</th>
-                <th width="33.3%">Kolorektal Taraması</th>
+                <th>Mamografi Taraması</th>
+                <th>Serviks Taraması</th>
+                <th>Kolorektal Taraması</th>
             </tr>
             <tr>
-                <td>
-                    <div style="font-size: 12px; margin-bottom: 2px;">{format_oran(ilce_ozet['Mamografi Oranı'])}</div>
-                    <div style="font-size: 8.8px; color: #334155;">Gereken: <b>{m_ilce_ger}</b> | Yapılan: <b>{m_ilce_yap}</b></div>
-                    <div style="font-size: 9px; color: #0f2c59; margin-top: 3px;">İstanbul Sırası: <b>{safe_int(ilce_ozet['Mamografi Sıra'])}.</b></div>
-                </td>
-                <td>
-                    <div style="font-size: 12px; margin-bottom: 2px;">{format_oran(ilce_ozet['Serviks Oranı'])}</div>
-                    <div style="font-size: 8.8px; color: #334155;">Gereken: <b>{s_ilce_ger}</b> | Yapılan: <b>{s_ilce_yap}</b></div>
-                    <div style="font-size: 9px; color: #0f2c59; margin-top: 3px;">İstanbul Sırası: <b>{safe_int(ilce_ozet['Serviks Sıra'])}.</b></div>
-                </td>
-                <td>
-                    <div style="font-size: 12px; margin-bottom: 2px;">{format_oran(ilce_ozet['Kolorektal Oranı'])}</div>
-                    <div style="font-size: 8.8px; color: #334155;">Gereken: <b>{k_ilce_ger}</b> | Yapılan: <b>{k_ilce_yap}</b></div>
-                    <div style="font-size: 9px; color: #0f2c59; margin-top: 3px;">İstanbul Sırası: <b>{safe_int(ilce_ozet['Kolorektal Sıra'])}.</b></div>
-                </td>
+                <td>{format_oran(ilce_ozet['Mamografi Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Mamografi Sıra'])}.</span></td>
+                <td>{format_oran(ilce_ozet['Serviks Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Serviks Sıra'])}.</span></td>
+                <td>{format_oran(ilce_ozet['Kolorektal Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Kolorektal Sıra'])}.</span></td>
             </tr>
         </table>
         
@@ -1474,7 +1313,7 @@ def get_ilce_rapor_pdf(df, secilen_ilce, secilen_aylar, logo_b64=None, ust_bilgi
         if chart_b64:
             html_content += f"""
             <div class="chart-box">
-                <img src="data:image/png;base64,{chart_b64}" width="525" />
+                <img src="data:image/png;base64,{chart_b64}" width="530" />
             </div>
             """
 
@@ -1567,10 +1406,15 @@ asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
 
 st.sidebar.header("1. Veri Yükleme")
 yuklenen_dosyalar = st.sidebar.file_uploader("KAN-TAR Excel Dosyalarını Yükleyin", type=["xlsx", "xls"], accept_multiple_files=True)
-yuklenen_ust_bilgi = st.sidebar.file_uploader("Kurumsal Üst Bilgi Görseli (Opsiyonel)", type=["png", "jpg", "jpeg"])
+yuklenen_ust_bilgi = st.sidebar.file_uploader("Üst Antet Görseli (ust_bilgi.png - Opsiyonel)", type=["png", "jpg", "jpeg"])
 yuklenen_logo = st.sidebar.file_uploader("İlçe Raporu Logosu (Opsiyonel)", type=["png", "jpg", "jpeg"])
-kantar_logo_b64 = get_kantar_logo_base64(yuklenen_logo)
+
 ust_bilgi_b64 = get_ust_bilgi_base64(yuklenen_ust_bilgi)
+kantar_logo_b64 = get_kantar_logo_base64(yuklenen_logo)
+
+with st.sidebar.expander("📝 Bilgi Notu Künye Bilgileri"):
+    hazirlayan_birim_input = st.text_input("Hazırlayan Birim", value="Halk Sağlığı Hizmetleri Başkanlığı")
+    sunulacak_makam_input = st.text_input("Sunulacak Makam", value="İl Sağlık Müdürlüğü Makamına")
 
 if yuklenen_dosyalar:
     try:
@@ -1706,7 +1550,7 @@ if yuklenen_dosyalar:
                 with col1:
                     st.download_button("📥 Excel İndir (İlçe)", data=get_excel(ilce_grup_sirali), file_name=f"{tarama_turu}_Ilce_Siralama.xlsx", key=f"{tarama_turu}_ilce_ex")
                 with col2:
-                    st.download_button("📄 PDF İndir (İlçe)", data=get_pdf(ilce_grup_pdf, f"{ilce_baslik} - {tarama_turu} İlçe Sıralaması"), file_name=f"{tarama_turu}_Ilce_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_ilce_pdf")
+                    st.download_button("📄 PDF İndir (İlçe)", data=get_pdf(ilce_grup_pdf, f"{ilce_baslik} - {tarama_turu} İlçe Sıralaması", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_Ilce_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_ilce_pdf")
                 
                 st.markdown("---")
 
@@ -1756,7 +1600,7 @@ if yuklenen_dosyalar:
                 with col3:
                     st.download_button("📥 Excel İndir (ASM)", data=get_excel(asm_grup_sirali), file_name=f"{tarama_turu}_ASM_Siralama.xlsx", key=f"{tarama_turu}_asm_ex")
                 with col4:
-                    st.download_button("📄 PDF İndir (ASM)", data=get_pdf(asm_grup_pdf, f"{ilce_baslik} - {tarama_turu} ASM Sıralaması"), file_name=f"{tarama_turu}_ASM_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_asm_pdf")
+                    st.download_button("📄 PDF İndir (ASM)", data=get_pdf(asm_grup_pdf, f"{ilce_baslik} - {tarama_turu} ASM Sıralaması", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_ASM_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_asm_pdf")
 
                 st.markdown("---")
 
@@ -1787,7 +1631,7 @@ if yuklenen_dosyalar:
                     with col5:
                         st.download_button("📥 Excel İndir (Birim)", data=get_excel(gosterilecek_df), file_name=f"{tarama_turu}_Birim_Siralama.xlsx", key=f"{tarama_turu}_birim_ex")
                     with col6:
-                        st.download_button("📄 PDF İndir (Birim)", data=get_pdf(gosterilecek_pdf, f"{ilce_baslik} - {tarama_turu} Birim Bazlı Sıralama"), file_name=f"{tarama_turu}_Birim_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_birim_pdf")
+                        st.download_button("📄 PDF İndir (Birim)", data=get_pdf(gosterilecek_pdf, f"{ilce_baslik} - {tarama_turu} Birim Bazlı Sıralama", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_Birim_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_birim_pdf")
 
             with tab1:
                 tablo_goster("Mamografi")
@@ -1798,23 +1642,24 @@ if yuklenen_dosyalar:
                 
             with tab4:
                 sirali_ay_isimleri = sort_month_labels(secilen_aylar)
-                logo_hash = len(kantar_logo_b64) if kantar_logo_b64 else 0
-                header_hash = len(ust_bilgi_b64) if ust_bilgi_b64 else 0
+                logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
 
                 def render_istanbul_yonetici_ozeti_bolumu(key_prefix="main"):
                     st.subheader("🏛️ İstanbul İl Geneli Yönetici Özeti Raporu (PDF)")
                     st.markdown(
                         f"Seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında İstanbul genelindeki tüm ilçelerin "
-                        "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) başarı oranlarını**, **il sıralamalarını** "
-                        "ve **%70 Bakanlık hedef barajını geçen / altında kalan ilçe sayılarını** grafikler ve karşılaştırmalı "
-                        "özet tablolarla tek bir yönetici özeti PDF dosyası olarak indirebilirsiniz."
+                        "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) il geneli sayı ve oranlarını**, **%70 hedef "
+                        "barajını geçen ilçe özetini** ve **tüm ilçelerin karşılaştırmalı il sıralamalarını** grafikler ve "
+                        "tablolarla tek bir yönetici özeti PDF dosyası olarak indirebilirsiniz."
                     )
                     with st.spinner("İstanbul İl Geneli Yönetici Özeti PDF hazırlanıyor..."):
                         il_ozet_pdf = get_istanbul_yonetici_ozeti_pdf(
                             df,
                             secilen_aylar,
                             logo_b64=kantar_logo_b64,
-                            ust_bilgi_b64=ust_bilgi_b64
+                            ust_bilgi_b64=ust_bilgi_b64,
+                            hazirlayan_birim=hazirlayan_birim_input,
+                            sunulacak_makam=sunulacak_makam_input,
                         )
 
                     st.download_button(
@@ -1842,7 +1687,7 @@ if yuklenen_dosyalar:
                         "PDF raporlarını tek bir `.zip` arşiv dosyası olarak oluşturup indirebilirsiniz."
                     )
 
-                    zip_cache_key = f"toplu_zip_v8_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}_{header_hash}"
+                    zip_cache_key = f"toplu_zip_v8_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}"
 
                     if st.button("📦 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)", key="toplu_zip_olustur_btn"):
                         if not mevcut_ilceler:
@@ -1861,7 +1706,9 @@ if yuklenen_dosyalar:
                                         ilce_adi,
                                         secilen_aylar,
                                         logo_b64=kantar_logo_b64,
-                                        ust_bilgi_b64=ust_bilgi_b64
+                                        ust_bilgi_b64=ust_bilgi_b64,
+                                        hazirlayan_birim=hazirlayan_birim_input,
+                                        sunulacak_makam=sunulacak_makam_input,
                                     )
                                     zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
                                     progress_bar.progress(idx / toplam_ilce)
@@ -1894,7 +1741,9 @@ if yuklenen_dosyalar:
                             secilen_ilce,
                             secilen_aylar,
                             logo_b64=kantar_logo_b64,
-                            ust_bilgi_b64=ust_bilgi_b64
+                            ust_bilgi_b64=ust_bilgi_b64,
+                            hazirlayan_birim=hazirlayan_birim_input,
+                            sunulacak_makam=sunulacak_makam_input,
                         )
                     
                     st.download_button(
@@ -2209,7 +2058,7 @@ if yuklenen_dosyalar:
                                 with c_mat_pdf:
                                     st.download_button(
                                         label=f"📄 PDF İndir ({tarama_turu} Matrisi)",
-                                        data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})"),
+                                        data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})", ust_bilgi_b64=ust_bilgi_b64),
                                         file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.pdf",
                                         mime="application/pdf",
                                         key=f"trend_matris_pdf_btn_{tarama_turu}"
@@ -2292,7 +2141,7 @@ if yuklenen_dosyalar:
                     with col_pdf:
                         st.download_button(
                             f"📄 PDF İndir ({tarama_turu} Sıfır Listesi)",
-                            data=get_pdf(df_birim_ozet, f"{tarama_turu} - Acil Müdahale Sıfır Tarama Birimleri"),
+                            data=get_pdf(df_birim_ozet, f"{tarama_turu} - Acil Müdahale Sıfır Tarama Birimleri", ust_bilgi_b64=ust_bilgi_b64),
                             file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.pdf",
                             mime="application/pdf",
                             key=f"acil_pdf_btn_{tarama_turu}"
