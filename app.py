@@ -1279,7 +1279,7 @@ def get_ilce_rapor_pdf(
     ahb_sayisi = safe_int(ilce_detay['Birim Adı'].nunique())
     kapsam_aciklama = (
         f"İlgili ilçeye bağlı toplam {asm_sayisi} ASM ve {ahb_sayisi} AHB değerlendirilmiştir. "
-        "Kanser Tarama verileri aşağıdadır:"
+        "SİNA sistemi üzerinden elde edilen kanser tarama verileri aşağıda sunulmuştur:"
     )
     
     def format_oran(oran):
