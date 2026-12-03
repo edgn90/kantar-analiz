@@ -432,6 +432,7 @@ def _build_bilgi_notu_header_html(
     ek_bilgi_str="",
     hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+    kapsam_aciklama="",
 ):
     """
     Proje klasöründe ust_bilgi.png varsa resmi T.C. Sağlık Bakanlığı İstanbul İl Sağlık Müdürlüğü
@@ -439,6 +440,10 @@ def _build_bilgi_notu_header_html(
     """
     bugun_str = datetime.now().strftime("%d.%m.%Y")
     konu_metni = "Kanser Tarama Değerlendirme Raporu"
+    aciklama_html = (
+        f"<div style='font-size: 9px; color: #2c3e50; margin: 4px 0 8px 0; text-align: left; line-height: 1.45;'>{kapsam_aciklama}</div>"
+        if kapsam_aciklama else ""
+    )
 
     if ust_bilgi_b64:
         alt_not_html = (
@@ -471,6 +476,7 @@ def _build_bilgi_notu_header_html(
                 <td class="kunye-deger">{aylar_str}</td>
             </tr>
         </table>
+        {aciklama_html}
         {alt_not_html}
         """
 
@@ -496,11 +502,13 @@ def _build_bilgi_notu_header_html(
                 </td>
             </tr>
         </table>
+        {aciklama_html}
         """
 
     return f"""
     <h1>{baslik_text}</h1>
     <div class="header-info" style="line-height: 1.5;">{alt_bilgi}</div>
+    {aciklama_html}
     """
 
 
@@ -1262,6 +1270,17 @@ def get_ilce_rapor_pdf(
         
     ilce_ozet = ilce_grup[ilce_grup['İlçe'] == secilen_ilce].iloc[0]
     ilce_detay = df[df['İlçe'] == secilen_ilce]
+
+    gecerli_asmler = [
+        a for a in ilce_detay['ASM Adı'].dropna().unique()
+        if str(a).strip() not in ("", "Bilinmeyen/Eksik ASM", "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı")
+    ]
+    asm_sayisi = len(gecerli_asmler)
+    ahb_sayisi = safe_int(ilce_detay['Birim Adı'].nunique())
+    kapsam_aciklama = (
+        f"İlgili ilçeye bağlı toplam {asm_sayisi} ASM ve {ahb_sayisi} AHB değerlendirilmiştir. "
+        "Kanser Tarama verileri aşağıdadır:"
+    )
     
     def format_oran(oran):
         if pd.isna(oran) or oran in (float("inf"), float("-inf")):
@@ -1278,6 +1297,7 @@ def get_ilce_rapor_pdf(
         ek_bilgi_str=f"<b>Değerlendirilen İlçe:</b> {secilen_ilce}",
         hazirlayan_birim=hazirlayan_birim,
         sunulacak_makam=sunulacak_makam,
+        kapsam_aciklama=kapsam_aciklama,
     )
 
     html_content = f"""
