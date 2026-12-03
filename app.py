@@ -152,6 +152,21 @@ def sort_month_labels(labels):
     return sorted(labels, key=lambda l: order_map.get(l, 999))
 
 
+def _format_aylar_tek_tek(secilen_aylar):
+    """
+    Seçilen ay etiketlerini kronolojik sıraya göre dosya uzantılarından temizleyip
+    tek tek virgülle ayrılmış metin haline getirir.
+    """
+    sirali = sort_month_labels(secilen_aylar)
+    temiz_aylar = []
+    for ay in sirali:
+        temiz = re.sub(r'\.(xlsx|xls)$', '', str(ay).strip(), flags=re.IGNORECASE)
+        temiz = temiz.replace('Birim Bazında', '').strip(' _-')
+        if temiz:
+            temiz_aylar.append(temiz)
+    return ", ".join(temiz_aylar)
+
+
 def style_gradient_safe(styler, subset_col, cmap_type="Blues"):
     """
     matplotlib kurulu olmasa dahi DataFrame hücrelerine mavi veya kırmızı
@@ -415,7 +430,7 @@ def _build_bilgi_notu_header_html(
     baslik_text,
     aylar_str,
     ek_bilgi_str="",
-    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
 ):
     """
@@ -423,7 +438,7 @@ def _build_bilgi_notu_header_html(
     BİLGİ NOTU üst antetini ve künye tablosunu üretir; yoksa standart başlık düzenine döner.
     """
     bugun_str = datetime.now().strftime("%d.%m.%Y")
-    konu_metni = f"{baslik_text} (Dönem: {aylar_str})"
+    konu_metni = "Kanser Tarama Değerlendirme Raporu"
 
     if ust_bilgi_b64:
         alt_not_html = (
@@ -451,11 +466,19 @@ def _build_bilgi_notu_header_html(
                 <td class="kunye-etiket">Konu:</td>
                 <td class="kunye-deger"><b>{konu_metni}</b></td>
             </tr>
+            <tr>
+                <td class="kunye-etiket">Kapsam:</td>
+                <td class="kunye-deger">{aylar_str}</td>
+            </tr>
         </table>
         {alt_not_html}
         """
 
-    alt_bilgi = f"<b>Kapsanan Aylar:</b> {aylar_str}"
+    alt_bilgi = (
+        f"<b>Hazırlayan Birim:</b> {hazirlayan_birim}<br>"
+        f"<b>Konu:</b> {konu_metni}<br>"
+        f"<b>Kapsam:</b> {aylar_str}"
+    )
     if ek_bilgi_str:
         alt_bilgi += f" | {ek_bilgi_str}"
 
@@ -466,7 +489,7 @@ def _build_bilgi_notu_header_html(
                 <td width="18%" style="border: none;"></td>
                 <td width="64%" style="border: none; text-align: center; vertical-align: middle;">
                     <h1 style="margin: 0 0 4px 0;">{baslik_text}</h1>
-                    <div class="header-info" style="margin: 0;">{alt_bilgi}</div>
+                    <div class="header-info" style="margin: 0; line-height: 1.5;">{alt_bilgi}</div>
                 </td>
                 <td width="18%" style="border: none; text-align: right; vertical-align: top; padding: 0;">
                     <img src="data:image/png;base64,{logo_b64}" width="105" />
@@ -477,7 +500,7 @@ def _build_bilgi_notu_header_html(
 
     return f"""
     <h1>{baslik_text}</h1>
-    <div class="header-info">{alt_bilgi}</div>
+    <div class="header-info" style="line-height: 1.5;">{alt_bilgi}</div>
     """
 
 
@@ -950,7 +973,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     secilen_aylar,
     logo_b64=None,
     ust_bilgi_b64=None,
-    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
 ):
     """
@@ -961,8 +984,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
 
-    sirali_aylar = sort_month_labels(secilen_aylar)
-    aylar_str = ", ".join(sirali_aylar)
+    aylar_str = _format_aylar_tek_tek(secilen_aylar)
 
     df_ilceler = df[df['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
     if df_ilceler.empty:
@@ -1221,14 +1243,13 @@ def get_ilce_rapor_pdf(
     secilen_aylar,
     logo_b64=None,
     ust_bilgi_b64=None,
-    hazirlayan_birim="Halk Sağlığı Hizmetleri Başkanlığı",
+    hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
 ):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
     
-    sirali_aylar = sort_month_labels(secilen_aylar)
-    aylar_str = ", ".join(sirali_aylar)
+    aylar_str = _format_aylar_tek_tek(secilen_aylar)
     
     ilce_grup = df.groupby('İlçe')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
     for t in ['Mamografi', 'Serviks', 'Kolorektal']:
@@ -1254,7 +1275,7 @@ def get_ilce_rapor_pdf(
         logo_b64=logo_b64,
         baslik_text=f"{secilen_ilce} İlçesi KAN-TAR Değerlendirme Raporu",
         aylar_str=aylar_str,
-        ek_bilgi_str="",
+        ek_bilgi_str=f"<b>Değerlendirilen İlçe:</b> {secilen_ilce}",
         hazirlayan_birim=hazirlayan_birim,
         sunulacak_makam=sunulacak_makam,
     )
@@ -1413,7 +1434,7 @@ ust_bilgi_b64 = get_ust_bilgi_base64(yuklenen_ust_bilgi)
 kantar_logo_b64 = get_kantar_logo_base64(yuklenen_logo)
 
 with st.sidebar.expander("📝 Bilgi Notu Künye Bilgileri"):
-    hazirlayan_birim_input = st.text_input("Hazırlayan Birim", value="Halk Sağlığı Hizmetleri Başkanlığı")
+    hazirlayan_birim_input = st.text_input("Hazırlayan Birim", value="Kanser Tarama ve Önleme Programları Birimi")
     sunulacak_makam_input = st.text_input("Sunulacak Makam", value="İl Sağlık Müdürlüğü Makamına")
 
 if yuklenen_dosyalar:
