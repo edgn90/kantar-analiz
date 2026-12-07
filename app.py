@@ -3,15 +3,13 @@ import os
 import re
 from datetime import datetime
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from reportlab.graphics.shapes import Drawing, Line, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -19,7 +17,6 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
-    Image as RLImage,
     PageBreak,
     Paragraph,
     SimpleDocTemplate,
@@ -69,18 +66,23 @@ SHIFT_BEFORE_8 = "08:00 Öncesi (Mesai Dışı)"
 
 
 def register_pdf_fonts() -> tuple[str, str]:
-    """Türkçe karakterleri destekleyen DejaVuSans fontlarını kaydeder."""
-    ttf_dir = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
-    regular_path = os.path.join(ttf_dir, "DejaVuSans.ttf")
-    bold_path = os.path.join(ttf_dir, "DejaVuSans-Bold.ttf")
+    """Türkçe karakterleri destekleyen sistem fontlarını (DejaVuSans / Arial / SegoeUI) kaydeder."""
+    if "CustomTR" in pdfmetrics.getRegisteredFontNames() and "CustomTR-Bold" in pdfmetrics.getRegisteredFontNames():
+        return "CustomTR", "CustomTR-Bold"
 
-    if "DejaVuSans" not in pdfmetrics.getRegisteredFontNames() and os.path.exists(regular_path):
-        pdfmetrics.registerFont(TTFont("DejaVuSans", regular_path))
-    if "DejaVuSans-Bold" not in pdfmetrics.getRegisteredFontNames() and os.path.exists(bold_path):
-        pdfmetrics.registerFont(TTFont("DejaVuSans-Bold", bold_path))
+    font_pairs = [
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ("/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
+        (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
+        (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\segoeuib.ttf"),
+        ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    ]
+    for reg_path, bold_path in font_pairs:
+        if os.path.exists(reg_path) and os.path.exists(bold_path):
+            pdfmetrics.registerFont(TTFont("CustomTR", reg_path))
+            pdfmetrics.registerFont(TTFont("CustomTR-Bold", bold_path))
+            return "CustomTR", "CustomTR-Bold"
 
-    if "DejaVuSans" in pdfmetrics.getRegisteredFontNames():
-        return "DejaVuSans", "DejaVuSans-Bold"
     return "Helvetica", "Helvetica-Bold"
 
 
@@ -813,78 +815,185 @@ def build_matrix_pdf_export(
     return buffer.getvalue()
 
 
-def _create_scorecard_chart(
+def _create_scorecard_drawing(
     inst_daily_df: pd.DataFrame,
     inst_hourly_series: pd.Series,
     inst_daily_avg: float,
     prov_daily_avg: float,
-) -> io.BytesIO:
-    """Kuruma özel tek sayfalık karne için günlük seyir ve saatlik yoğunluk çift grafiği üretir."""
-    plt.rcParams["font.family"] = "DejaVu Sans"
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 2.75), dpi=220)
-    fig.patch.set_facecolor("white")
+    total_width: float,
+    total_height: float,
+    font_regular: str,
+    font_bold: str,
+) -> Drawing:
+    """Kuruma özel tek sayfalık karne için harici kütüphane gerektirmeyen vektörel çift grafik üretir."""
+    d = Drawing(total_width, total_height)
+    gap = 12.0
+    panel_w = (total_width - gap) / 2.0
+
+    def draw_bar_panel(
+        x_offset: float,
+        title: str,
+        labels: list[str],
+        values: list[int],
+        bar_colors: list,
+        ref_lines: list[tuple[float, object, str]],
+        label_step: int,
+    ) -> None:
+        # Panel çerçevesi
+        d.add(
+            Rect(
+                x_offset,
+                0,
+                panel_w,
+                total_height,
+                fillColor=colors.white,
+                strokeColor=colors.HexColor("#DCE4EC"),
+                strokeWidth=0.5,
+            )
+        )
+        d.add(
+            String(
+                x_offset + 8,
+                total_height - 13,
+                title,
+                fontName=font_bold,
+                fontSize=7.4,
+                fillColor=colors.HexColor("#102A43"),
+            )
+        )
+
+        # Lejant / referans açıklamaları
+        leg_x = x_offset + 8
+        leg_y = total_height - 23
+        for idx_r, (r_val, r_col, r_lbl) in enumerate(ref_lines):
+            lx = leg_x + idx_r * 112
+            d.add(Line(lx, leg_y + 2.5, lx + 11, leg_y + 2.5, strokeColor=r_col, strokeWidth=1.2, strokeDashArray=[2, 2]))
+            d.add(
+                String(
+                    lx + 14,
+                    leg_y,
+                    r_lbl,
+                    fontName=font_regular,
+                    fontSize=6.0,
+                    fillColor=colors.HexColor("#334E68"),
+                )
+            )
+
+        plot_x = x_offset + 24
+        plot_y = 20.0
+        plot_w = panel_w - 32
+        plot_h = total_height - 48.0
+
+        max_ref = max([r[0] for r in ref_lines], default=0.0)
+        max_val = max(max(values, default=0), max_ref, 1.0) * 1.12
+
+        # Yatay ızgara çizgileri (3 kademe)
+        for step_idx in range(4):
+            frac = step_idx / 3.0
+            gy = plot_y + frac * plot_h
+            g_val = int(round(frac * max_val))
+            d.add(
+                Line(
+                    plot_x,
+                    gy,
+                    plot_x + plot_w,
+                    gy,
+                    strokeColor=colors.HexColor("#E2E8F0") if step_idx > 0 else colors.HexColor("#9FB3C8"),
+                    strokeWidth=0.45 if step_idx > 0 else 0.7,
+                )
+            )
+            d.add(
+                String(
+                    plot_x - 3,
+                    gy - 2,
+                    str(g_val),
+                    fontName=font_regular,
+                    fontSize=5.8,
+                    fillColor=colors.HexColor("#486581"),
+                    textAnchor="end",
+                )
+            )
+
+        n = len(values)
+        if n > 0:
+            slot_w = plot_w / n
+            bar_w = max(min(slot_w * 0.64, 14.0), 1.8)
+            for i, val in enumerate(values):
+                bx = plot_x + i * slot_w + (slot_w - bar_w) / 2.0
+                bh = (val / max_val) * plot_h if max_val > 0 else 0.0
+                if bh > 0:
+                    d.add(
+                        Rect(
+                            bx,
+                            plot_y,
+                            bar_w,
+                            bh,
+                            fillColor=bar_colors[i],
+                            strokeColor=None,
+                        )
+                    )
+                if i % label_step == 0:
+                    d.add(
+                        String(
+                            plot_x + (i + 0.5) * slot_w,
+                            plot_y - 9,
+                            labels[i],
+                            fontName=font_regular,
+                            fontSize=5.5,
+                            fillColor=colors.HexColor("#334E68"),
+                            textAnchor="middle",
+                        )
+                    )
+
+        # Yatay referans çizgileri (Kurum Ort. ve İl Ort.)
+        for r_val, r_col, _ in ref_lines:
+            if r_val > 0 and max_val > 0:
+                ry = plot_y + min(r_val / max_val, 1.0) * plot_h
+                d.add(
+                    Line(
+                        plot_x,
+                        ry,
+                        plot_x + plot_w,
+                        ry,
+                        strokeColor=r_col,
+                        strokeWidth=1.1,
+                        strokeDashArray=[3, 2],
+                    )
+                )
 
     # Sol panel: Günlük aktif işlem seyri
-    x_labels = [d[:5] for d in inst_daily_df["Tarih_Str"]]
+    x_labels = [d_str[:5] for d_str in inst_daily_df["Tarih_Str"]]
     y_vals = inst_daily_df["Aktif_Islem"].tolist()
-    x_pos = list(range(len(x_labels)))
-
-    ax1.bar(x_pos, y_vals, color="#1B365D", width=0.68, label="Günlük Aktif İşlem")
-    if len(x_pos) > 0:
-        ax1.axhline(
-            inst_daily_avg,
-            color="#2B6CB0",
-            linestyle="--",
-            linewidth=1.1,
-            label=f"Kurum Ort. ({inst_daily_avg:.1f})",
-        )
-        ax1.axhline(
-            prov_daily_avg,
-            color="#D97706",
-            linestyle=":",
-            linewidth=1.2,
-            label=f"İl Kurum Ort. ({prov_daily_avg:.1f})",
-        )
-    ax1.set_title("Günlük Aktif İşlem Seyri", fontsize=8.5, fontweight="bold", color="#102A43", pad=6)
-    ax1.set_ylabel("İşlem Sayısı", fontsize=7.5, color="#334E68")
-    step = max(1, len(x_labels) // 10)
-    ax1.set_xticks(x_pos[::step])
-    ax1.set_xticklabels(x_labels[::step], fontsize=6.5, rotation=30, ha="right")
-    ax1.tick_params(axis="y", labelsize=6.8)
-    ax1.grid(axis="y", linestyle="--", alpha=0.35, color="#CBD5E1")
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="upper right", fontsize=6.2, frameon=True, facecolor="#F8FAFC", edgecolor="none")
+    day_step = max(1, len(x_labels) // 7)
+    draw_bar_panel(
+        x_offset=0.0,
+        title="Günlük Aktif İşlem Seyri",
+        labels=x_labels,
+        values=y_vals,
+        bar_colors=[colors.HexColor("#1B365D")] * len(y_vals),
+        ref_lines=[
+            (inst_daily_avg, colors.HexColor("#2B6CB0"), f"Kurum Ort. ({inst_daily_avg:.1f})"),
+            (prov_daily_avg, colors.HexColor("#D97706"), f"İl Kurum Ort. ({prov_daily_avg:.1f})"),
+        ],
+        label_step=day_step,
+    )
 
     # Sağ panel: Saatlik yoğunluk profili (08:00-17:00 Mesai İçi vs 17:00+ Ek Mesai)
     hours = list(range(8, 22))
     h_vals = [int(inst_hourly_series.get(h, 0)) for h in hours]
-    h_labels = [f"{h:02d}:00" for h in hours]
-    bar_colors = ["#1B365D" if h < 17 else "#D97706" for h in hours]
-
-    ax2.bar(range(len(hours)), h_vals, color=bar_colors, width=0.68)
-    ax2.axvline(8.5, color="#9FB3C8", linestyle="--", linewidth=0.9)
-    ax2.set_title(
-        "Saatlik Çekim Yoğunluğu (Lacivert: 08-17 | Turuncu: 17:00+)",
-        fontsize=8.2,
-        fontweight="bold",
-        color="#102A43",
-        pad=6,
+    h_labels = [f"{h:02d}" for h in hours]
+    h_colors = [colors.HexColor("#1B365D") if h < 17 else colors.HexColor("#D97706") for h in hours]
+    draw_bar_panel(
+        x_offset=panel_w + gap,
+        title="Saatlik Yoğunluk (Lacivert: 08-17 | Turuncu: 17:00+)",
+        labels=h_labels,
+        values=h_vals,
+        bar_colors=h_colors,
+        ref_lines=[],
+        label_step=2,
     )
-    ax2.set_ylabel("İşlem Sayısı", fontsize=7.5, color="#334E68")
-    ax2.set_xticks(range(0, len(hours), 2))
-    ax2.set_xticklabels([h_labels[i] for i in range(0, len(hours), 2)], fontsize=6.5, rotation=30, ha="right")
-    ax2.tick_params(axis="y", labelsize=6.8)
-    ax2.grid(axis="y", linestyle="--", alpha=0.35, color="#CBD5E1")
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
 
-    plt.tight_layout(pad=1.0)
-    img_buf = io.BytesIO()
-    fig.savefig(img_buf, format="png", dpi=220)
-    plt.close(fig)
-    img_buf.seek(0)
-    return img_buf
+    return d
 
 
 def build_kurum_scorecard_pdf(
@@ -1113,7 +1222,7 @@ def build_kurum_scorecard_pdf(
             f"{diff_total_pct:+.1f}%",
         ],
         [
-            "Çalışılan Gün Başına Günlük Ort. İşlem",
+            "Hafta İçi İş Günü Başına Günlük Ort. İşlem",
             f"{inst_daily_avg:.1f}",
             f"{peer_avg_daily:.1f}",
             f"{prov_kurum_avg_daily:.1f}",
@@ -1178,7 +1287,7 @@ def build_kurum_scorecard_pdf(
     elements.append(comp_tbl)
     elements.append(Spacer(1, 2.5 * mm))
 
-    # 4. Günlük Seyir & Saatlik Yoğunluk Grafiği
+    # 4. Günlük Seyir & Saatlik Yoğunluk Grafiği (Vektörel ReportLab Drawing)
     elements.append(Paragraph("2. Günlük Performans Seyri ve Saatlik Çalışma Profili", sec_style))
 
     inst_daily_map = inst_active.groupby(pd.to_datetime(inst_active["Tarih"]).dt.strftime("%d.%m.%Y")).size()
@@ -1196,14 +1305,17 @@ def build_kurum_scorecard_pdf(
     inst_daily_df = pd.DataFrame(daily_records)
     inst_hourly_series = inst_active.groupby("Saat").size()
 
-    chart_buf = _create_scorecard_chart(
+    chart_drawing = _create_scorecard_drawing(
         inst_daily_df=inst_daily_df,
         inst_hourly_series=inst_hourly_series,
         inst_daily_avg=inst_daily_avg,
         prov_daily_avg=prov_kurum_avg_daily,
+        total_width=usable_w,
+        total_height=49 * mm,
+        font_regular=font_regular,
+        font_bold=font_bold,
     )
-    chart_img = RLImage(chart_buf, width=usable_w, height=49 * mm)
-    elements.append(chart_img)
+    elements.append(chart_drawing)
     elements.append(Spacer(1, 2 * mm))
 
     # 5. Günlük İşlem Dökümü (Tek sayfaya sığması için 3 yan yana sütun bloğu)
