@@ -30,6 +30,8 @@ except Exception:
 # Sayfa Ayarları
 st.set_page_config(page_title="KAN-TAR Analiz Sistemi", layout="wide")
 
+fragment_decorator = getattr(st, "fragment", getattr(st, "experimental_fragment", lambda f: f))
+
 ISTANBUL_39_ILCELER = [
     "Adalar", "Arnavutköy", "Ataşehir", "Avcılar", "Bağcılar", "Bahçelievler",
     "Bakırköy", "Başakşehir", "Bayrampaşa", "Beşiktaş", "Beykoz", "Beylikdüzü",
@@ -222,6 +224,7 @@ def _download_font(url, dest_path):
         return False
 
 
+@st.cache_resource
 def get_turkish_font_paths():
     """
     Türkçe karakter destekli DejaVuSans ve DejaVuSans-Bold fontlarının
@@ -263,6 +266,7 @@ def get_turkish_font_paths():
     return None, None
 
 
+@st.cache_resource
 def setup_fonts():
     """
     Fontları hem ReportLab çekirdeğine hem de xhtml2pdf DEFAULT_FONT haritasına kaydeder
@@ -304,34 +308,21 @@ def setup_fonts():
 def _trim_vertical_whitespace(img_rgba, pad=8):
     """
     Tam A4 sayfa boyutunda (ör. 1387x1961) kaydedilmiş antet görsellerindeki
-    alt/üst boş şeffaf veya beyaz alanları otomatik kırpar; yatay genişliği korur.
+    alt/üst boş şeffaf veya beyaz alanları C tabanlı getbbox() ile kırpar; yatay genişliği korur.
     """
     try:
         w, h = img_rgba.size
         alpha = img_rgba.getchannel("A")
-        r_ch, g_ch, b_ch = img_rgba.split()[:3]
-
-        visible_rows = []
-        alpha_data = alpha.load()
-        r_data = r_ch.load()
-        g_data = g_ch.load()
-        b_data = b_ch.load()
-
-        for y in range(h):
-            row_has_content = False
-            for x in range(0, w, 2):
-                if alpha_data[x, y] > 12:
-                    if r_data[x, y] < 250 or g_data[x, y] < 250 or b_data[x, y] < 250:
-                        row_has_content = True
-                        break
-            if row_has_content:
-                visible_rows.append(y)
-
-        if not visible_rows:
+        gray = img_rgba.convert("L")
+        white_bg = Image.new("L", (w, h), 255)
+        composited_gray = Image.composite(gray, white_bg, alpha.point(lambda a: 255 if a > 12 else 0))
+        mask = composited_gray.point(lambda p: 255 if p < 250 else 0)
+        bbox = mask.getbbox()
+        if not bbox:
             return img_rgba
 
-        y_min = max(0, min(visible_rows) - pad)
-        y_max = min(h, max(visible_rows) + pad + 1)
+        y_min = max(0, bbox[1] - pad)
+        y_max = min(h, bbox[3] + pad)
         if y_max - y_min >= 20:
             return img_rgba.crop((0, y_min, w, y_max))
         return img_rgba
@@ -339,6 +330,7 @@ def _trim_vertical_whitespace(img_rgba, pad=8):
         return img_rgba
 
 
+@st.cache_data(show_spinner=False)
 def _image_bytes_to_png_base64(raw_bytes, auto_crop_vertical=False):
     """
     Görseli xhtml2pdf ile %100 uyumlu RGB PNG formatına dönüştürüp base64 string olarak döndürür.
@@ -357,7 +349,7 @@ def _image_bytes_to_png_base64(raw_bytes, auto_crop_vertical=False):
         return None
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def _load_local_image_base64(path, mtime, auto_crop_vertical=False):
     try:
         with open(path, "rb") as f:
@@ -576,7 +568,7 @@ def _parse_mapping_excel_source(source):
     return asm_dict, ilce_dict
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_asm_mapping_from_disk(candidate_signature):
     try:
         if not candidate_signature:
@@ -600,7 +592,7 @@ def get_active_asm_mapping():
     return load_asm_mapping_from_disk(signature)
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
     ilce_mapping = ilce_mapping or {}
@@ -649,7 +641,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
                 tum_veriler.append(temp_df)
                 continue
                 
-        df_temp = pd.read_excel(file, header=None, nrows=15)
+        df_temp = pd.read_excel(xls, header=None, nrows=15)
         header_idx = 1 
         for i, row in df_temp.iterrows():
             row_str = " ".join([str(h).lower() for h in row.tolist()])
@@ -657,7 +649,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
                 header_idx = i
                 break
                 
-        df_old = pd.read_excel(file, header=header_idx)
+        df_old = pd.read_excel(xls, header=header_idx)
         df_old.columns = [str(c).strip() for c in df_old.columns]
         
         sutun_degisiklikleri = {}
@@ -722,30 +714,35 @@ def load_data(files, asm_mapping, ilce_mapping=None):
             .fillna(0)
         )
 
-    norm_birim_keys = combined_df['Birim Adı'].apply(normalize_tr_text)
+    unique_birimler = combined_df['Birim Adı'].unique()
+    unique_norm_map = {b: normalize_tr_text(b) for b in unique_birimler}
+    norm_birim_keys = combined_df['Birim Adı'].map(unique_norm_map)
     
     if asm_mapping:
         combined_df['ASM Adı'] = norm_birim_keys.map(asm_mapping).fillna("Bilinmeyen/Eksik ASM")
     else:
         combined_df['ASM Adı'] = "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı"
 
-    def get_district(birim_adi):
-        norm_key = normalize_tr_text(str(birim_adi).strip())
+    ilceler_upper = [(d, d.upper().replace('İ', 'I')) for d in ISTANBUL_39_ILCELER]
+
+    def get_district_unique(birim_adi):
+        norm_key = unique_norm_map[birim_adi]
         if norm_key in ilce_mapping:
             return ilce_mapping[norm_key]
-        birim_adi_upper = str(birim_adi).upper().replace('İ', 'I')
-        for d in ISTANBUL_39_ILCELER:
-            if d.upper().replace('İ', 'I') in birim_adi_upper:
+        birim_adi_upper = birim_adi.upper().replace('İ', 'I')
+        for d, d_up in ilceler_upper:
+            if d_up in birim_adi_upper:
                 return d
         if "EYÜP" in birim_adi_upper or "EYUP" in birim_adi_upper:
             return "Eyüpsultan"
         return "Diğer/Kurum Tabiplikleri"
 
-    combined_df['İlçe'] = combined_df['Birim Adı'].apply(get_district)
+    birim_to_district = {b: get_district_unique(b) for b in unique_birimler}
+    combined_df['İlçe'] = combined_df['Birim Adı'].map(birim_to_district)
     return combined_df
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def get_excel(df):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -753,6 +750,7 @@ def get_excel(df):
     return output.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def get_pdf(df, title, ust_bilgi_b64=None):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
@@ -786,6 +784,41 @@ def get_pdf(df, title, ust_bilgi_b64=None):
     pdf_buffer = io.BytesIO()
     pisa.CreatePDF(io.BytesIO(html_content.encode('utf-8')), dest=pdf_buffer, encoding='utf-8')
     return pdf_buffer.getvalue()
+
+
+def render_on_demand_pdf_button(df_pdf, title, file_name, button_label, key, ust_bilgi_b64=None):
+    """
+    PDF derleme işlemini yalnızca kullanıcı ilgili PDF butonuna tıkladığında tetikler;
+    oluşturulan dosyayı oturumda önbelleğe alıp indirme butonunu gösterir.
+    """
+    state_key = f"pdf_blob_{key}"
+    sig_key = f"pdf_sig_{key}"
+    current_sig = (
+        title,
+        len(df_pdf),
+        tuple(df_pdf.columns),
+        tuple(df_pdf.iloc[0].astype(str)) if not df_pdf.empty else (),
+        tuple(df_pdf.iloc[-1].astype(str)) if not df_pdf.empty else (),
+        len(ust_bilgi_b64) if ust_bilgi_b64 else 0,
+    )
+
+    if st.session_state.get(sig_key) != current_sig:
+        st.session_state.pop(state_key, None)
+        st.session_state[sig_key] = current_sig
+
+    if state_key not in st.session_state:
+        if st.button(button_label, key=f"{key}_prep"):
+            with st.spinner("PDF hazırlanıyor..."):
+                st.session_state[state_key] = get_pdf(df_pdf, title, ust_bilgi_b64=ust_bilgi_b64)
+
+    if state_key in st.session_state:
+        st.download_button(
+            label=f"⬇️ {file_name} İndir",
+            data=st.session_state[state_key],
+            file_name=file_name,
+            mime="application/pdf",
+            key=f"{key}_dl"
+        )
 
 
 def build_ilce_asm_ranking_df(ilce_detay, tarama_turu):
@@ -873,6 +906,7 @@ def _create_ilce_asm_chart_pillow_base64(asm_df, secilen_ilce, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
+@st.cache_data(show_spinner=False)
 def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
     asm_df = build_ilce_asm_ranking_df(ilce_detay, tarama_turu)
     if asm_df.empty:
@@ -918,6 +952,7 @@ def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
+@st.cache_data(show_spinner=False)
 def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     """
     Tüm İstanbul ilçelerinin ilgili tarama türündeki il sıralamasını ve oranlarını
@@ -976,6 +1011,7 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     return base64.b64encode(buf.getvalue()).decode('utf-8')
 
 
+@st.cache_data(show_spinner=False)
 def get_istanbul_yonetici_ozeti_pdf(
     df,
     secilen_aylar,
@@ -1245,6 +1281,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     return pdf_buffer.getvalue()
 
 
+@st.cache_data(show_spinner=False)
 def get_ilce_rapor_pdf(
     df,
     secilen_ilce,
@@ -1441,6 +1478,544 @@ def get_ilce_rapor_pdf(
     return pdf_buffer.getvalue()
 
 
+@fragment_decorator
+def render_ilce_bazli_rapor_fragment(
+    df,
+    secilen_ilce,
+    secilen_aylar,
+    kantar_logo_b64,
+    ust_bilgi_b64,
+    hazirlayan_birim_input,
+    sunulacak_makam_input,
+):
+    sirali_ay_isimleri = sort_month_labels(secilen_aylar)
+    logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
+
+    def render_istanbul_yonetici_ozeti_bolumu(key_prefix="main"):
+        st.subheader("🏛️ İstanbul İl Geneli Yönetici Özeti Raporu (PDF)")
+        st.markdown(
+            f"Seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında İstanbul genelindeki tüm ilçelerin "
+            "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) il geneli sayı ve oranlarını**, **%70 hedef "
+            "barajını geçen ilçe özetini** ve **tüm ilçelerin karşılaştırmalı il sıralamalarını** grafikler ve "
+            "tablolarla tek bir yönetici özeti PDF dosyası olarak indirebilirsiniz."
+        )
+        with st.spinner("İstanbul İl Geneli Yönetici Özeti PDF hazırlanıyor..."):
+            il_ozet_pdf = get_istanbul_yonetici_ozeti_pdf(
+                df,
+                secilen_aylar,
+                logo_b64=kantar_logo_b64,
+                ust_bilgi_b64=ust_bilgi_b64,
+                hazirlayan_birim=hazirlayan_birim_input,
+                sunulacak_makam=sunulacak_makam_input,
+            )
+
+        st.download_button(
+            label="📥 İstanbul İl Geneli Yönetici Özeti İndir (PDF)",
+            data=il_ozet_pdf,
+            file_name="Istanbul_Il_Geneli_KANTAR_Yonetici_Ozeti.pdf",
+            mime="application/pdf",
+            key=f"istanbul_yonetici_ozeti_pdf_btn_{key_prefix}"
+        )
+
+    if secilen_ilce == "Tüm İlçeler":
+        render_istanbul_yonetici_ozeti_bolumu(key_prefix="all")
+
+        st.markdown("---")
+        st.subheader("📦 Tüm İlçeler İçin Toplu PDF Raporu (.ZIP)")
+        
+        mevcut_ilceler = sorted([
+            ilce for ilce in df['İlçe'].unique() 
+            if ilce != "Diğer/Kurum Tabiplikleri"
+        ])
+        
+        st.markdown(
+            f"Sol menüden belirli bir ilçe seçilmediği için seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında "
+            f"veride yer alan **{len(mevcut_ilceler)} ilçenin** tamamına ait ayrı ayrı hazırlanmış Türkçe karakter uyumlu "
+            "PDF raporlarını tek bir `.zip` arşiv dosyası olarak oluşturup indirebilirsiniz."
+        )
+
+        zip_cache_key = f"toplu_zip_v8_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}"
+
+        if st.button("📦 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)", key="toplu_zip_olustur_btn"):
+            if not mevcut_ilceler:
+                st.warning("Rapor oluşturulacak geçerli ilçe verisi bulunamadı.")
+            else:
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                zip_buffer = io.BytesIO()
+                
+                with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    toplam_ilce = len(mevcut_ilceler)
+                    for idx, ilce_adi in enumerate(mevcut_ilceler, start=1):
+                        status_text.text(f"PDF hazırlanıyor ({idx}/{toplam_ilce}): {ilce_adi} İlçesi...")
+                        ilce_pdf_bytes = get_ilce_rapor_pdf(
+                            df,
+                            ilce_adi,
+                            secilen_aylar,
+                            logo_b64=kantar_logo_b64,
+                            ust_bilgi_b64=ust_bilgi_b64,
+                            hazirlayan_birim=hazirlayan_birim_input,
+                            sunulacak_makam=sunulacak_makam_input,
+                        )
+                        zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
+                        progress_bar.progress(idx / toplam_ilce)
+                
+                status_text.empty()
+                progress_bar.empty()
+                st.session_state[zip_cache_key] = zip_buffer.getvalue()
+
+        if zip_cache_key in st.session_state:
+            st.success(f"✅ {len(mevcut_ilceler)} ilçe için PDF raporları arşivlendi ve indirilmeye hazır!")
+            st.download_button(
+                label="📥 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)",
+                data=st.session_state[zip_cache_key],
+                file_name="Tum_Ilceler_KANTAR_Raporlari.zip",
+                mime="application/zip",
+                key="toplu_zip_indir_btn"
+            )
+    else:
+        st.subheader(f"📑 {secilen_ilce} İlçesi Özel Değerlendirme Raporu")
+        st.markdown(f"Bu rapor **{', '.join(sirali_ay_isimleri)}** dönemlerini kapsamaktadır.")
+        st.markdown("Rapor İçeriği:")
+        st.markdown("- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı")
+        st.markdown("- **2.** 3 tarama türü için ASM'lerin **ilçe içi sırasını** ve **oranlarını** gösteren 3 ayrı grafik")
+        st.markdown("- **3.** İlçeye bağlı tüm Aile Sağlığı Merkezlerinin (ASM) ve altındaki AHB birimlerinin **gereken**, **yapılan** tarama sayıları ile **başarı oranları**")
+        st.markdown("- **%50'nin altında kalan oranlar için kırmızı uyarı vurgusu** ⚠️")
+        
+        with st.spinner("PDF Raporu Hazırlanıyor, lütfen bekleyin..."):
+            pdf_data = get_ilce_rapor_pdf(
+                df,
+                secilen_ilce,
+                secilen_aylar,
+                logo_b64=kantar_logo_b64,
+                ust_bilgi_b64=ust_bilgi_b64,
+                hazirlayan_birim=hazirlayan_birim_input,
+                sunulacak_makam=sunulacak_makam_input,
+            )
+        
+        st.download_button(
+            label=f"📥 {secilen_ilce} Raporunu İndir (PDF)",
+            data=pdf_data,
+            file_name=f"{secilen_ilce}_Ilce_KANTAR_Raporu.pdf",
+            mime="application/pdf"
+        )
+
+        st.markdown("---")
+        render_istanbul_yonetici_ozeti_bolumu(key_prefix="single")
+
+        st.markdown("---")
+        st.markdown(f"### 📊 {secilen_ilce} İlçesi - ASM İlçe İçi Sıralaması ve Oranları")
+        ilce_detay_ui = df[df['İlçe'] == secilen_ilce].copy()
+
+        for ikon, tarama_turu, renk_skalasi in [
+            ("🎀", "Mamografi", "Blues"),
+            ("🎗️", "Serviks", "Purples"),
+            ("🧬", "Kolorektal", "Greens"),
+        ]:
+            asm_rank_df = build_ilce_asm_ranking_df(ilce_detay_ui, tarama_turu)
+            if not asm_rank_df.empty:
+                plot_rank_df = asm_rank_df.iloc[::-1]
+                max_x_val = max(100, float(plot_rank_df['Oran (%)'].max()) * 1.15)
+                fig_ilce_asm = px.bar(
+                    plot_rank_df,
+                    x='Oran (%)',
+                    y='Sıralı ASM Etiketi',
+                    orientation='h',
+                    text='Oran (%)',
+                    title=f"{ikon} {secilen_ilce} İlçesi - {tarama_turu} Taraması ASM İlçe İçi Sıralaması ve Oranları",
+                    color='Oran (%)',
+                    color_continuous_scale=renk_skalasi,
+                    labels={'Sıralı ASM Etiketi': 'İlçe İçi Sıra ve ASM Adı', 'Oran (%)': 'Başarı Oranı (%)'}
+                )
+                fig_ilce_asm.update_traces(texttemplate='%{text:.2f}%', textposition='outside')
+                fig_ilce_asm.update_layout(
+                    xaxis_range=[0, max_x_val],
+                    height=max(320, len(plot_rank_df) * 34),
+                    showlegend=False
+                )
+                fig_ilce_asm.add_vline(
+                    x=70,
+                    line_dash="dash",
+                    line_color="red",
+                    line_width=2,
+                    annotation_text="Bakanlık %70 Alt Sınır Hedefi",
+                    annotation_position="top right"
+                )
+                st.plotly_chart(fig_ilce_asm, use_container_width=True)
+
+
+@fragment_decorator
+def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar, ust_bilgi_b64):
+    st.subheader("📈 Aylık Trend ve Gelişim Analizi")
+    
+    if len(secilen_aylar) < 2:
+        st.info("Trend analizi yapabilmek için sol menüden en az 2 farklı ay (dosya) seçmelisiniz.")
+        return
+
+    if secilen_ilce == "Tüm İlçeler":
+        st.markdown("**Tüm İstanbul Geneli Aylık Trend**")
+        trend_df_raw = df_filtrelenmis_ay.copy()
+        hedef_isim = "İstanbul Geneli"
+    else:
+        trend_df_raw = df_filtrelenmis_ay[df_filtrelenmis_ay['İlçe'] == secilen_ilce].copy()
+        trend_seviyesi = st.radio("Trend Seviyesi Seçin:", ["İlçe Geneli", "Belirli Bir ASM"])
+        
+        if trend_seviyesi == "Belirli Bir ASM":
+            asm_listesi = sorted(trend_df_raw['ASM Adı'].unique())
+            secilen_asm_trend = st.selectbox("Analiz edilecek ASM'yi seçin:", asm_listesi)
+            trend_df_raw = trend_df_raw[trend_df_raw['ASM Adı'] == secilen_asm_trend]
+            hedef_isim = secilen_asm_trend
+        else:
+            hedef_isim = f"{secilen_ilce} İlçe Geneli"
+    
+    trend_grup = trend_df_raw.groupby('Dosya (Ay)')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
+    
+    month_order_map_trend = build_month_order_map(trend_grup['Dosya (Ay)'].tolist())
+    trend_grup['Ay_Sira'] = trend_grup['Dosya (Ay)'].map(month_order_map_trend)
+    trend_grup = trend_grup.sort_values('Ay_Sira').drop('Ay_Sira', axis=1).reset_index(drop=True)
+    
+    for t in ['Mamografi', 'Serviks', 'Kolorektal']:
+        trend_grup[f'{t} Oranı (%)'] = (
+            (trend_grup[f'{t} Yapılan'] / trend_grup[f'{t} Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+    
+    trend_uzun_df = trend_grup.melt(
+        id_vars=['Dosya (Ay)'],
+        value_vars=['Mamografi Oranı (%)', 'Serviks Oranı (%)', 'Kolorektal Oranı (%)'],
+        var_name='Tarama Türü',
+        value_name='Başarı Oranı (%)'
+    )
+    max_y_trend = max(100, float(trend_uzun_df['Başarı Oranı (%)'].max()) * 1.12)
+
+    st.markdown(f"#### 📊 {hedef_isim} - Tarama Oranları Değişimi")
+    fig_trend = px.line(
+        trend_uzun_df,
+        x='Dosya (Ay)',
+        y='Başarı Oranı (%)',
+        color='Tarama Türü',
+        markers=True,
+        title=f"{hedef_isim} - Aylık Tarama Oranları Değişimi (Bakanlık %70 Alt Sınır Hedefi)"
+    )
+    fig_trend.update_layout(yaxis_range=[0, max_y_trend])
+    fig_trend.add_hline(
+        y=70,
+        line_dash="dash",
+        line_color="red",
+        line_width=2,
+        annotation_text="Bakanlık %70 Alt Sınır Hedefi",
+        annotation_position="top right"
+    )
+    st.plotly_chart(fig_trend, use_container_width=True)
+    
+    st.markdown("#### 💡 Son Durum ve Otomatik İçgörüler")
+    
+    son_ay = trend_grup.iloc[-1]
+    onceki_ay = trend_grup.iloc[-2]
+    
+    son_ay_isim = str(son_ay['Dosya (Ay)']).replace('.xlsx', '').replace('Birim Bazında', '').strip()
+    onceki_ay_isim = str(onceki_ay['Dosya (Ay)']).replace('.xlsx', '').replace('Birim Bazında', '').strip()
+    
+    st.markdown(f"***{son_ay_isim}*** verileri ile ***{onceki_ay_isim}*** verilerinin karşılaştırması:")
+    
+    col_m, col_s, col_k = st.columns(3)
+    
+    def metric_goster(col, baslik, oran_kolon):
+        guncel_deger = son_ay[oran_kolon]
+        fark = son_ay[oran_kolon] - onceki_ay[oran_kolon]
+        col.metric(
+            label=baslik, 
+            value=f"%{guncel_deger:.2f}", 
+            delta=f"{fark:.2f}%"
+        )
+    
+    metric_goster(col_m, "🎀 Mamografi", "Mamografi Oranı (%)")
+    metric_goster(col_s, "🎗️ Serviks", "Serviks Oranı (%)")
+    metric_goster(col_k, "🧬 Kolorektal", "Kolorektal Oranı (%)")
+
+    st.markdown("---")
+    st.markdown("#### 🚀 Ayın Yükselenleri / Düşenleri ve Aylık Performans Matrisi")
+
+    if secilen_ilce == "Tüm İlçeler":
+        matris_kirilim = st.radio(
+            "Karşılaştırma Düzeyi:",
+            ["İlçe Bazlı", "ASM Bazlı"],
+            horizontal=True,
+            key="trend_matris_kirilim_all"
+        )
+        matris_base_df = df_filtrelenmis_ay[
+            df_filtrelenmis_ay['İlçe'] != "Diğer/Kurum Tabiplikleri"
+        ].copy()
+    else:
+        matris_kirilim = st.radio(
+            "Karşılaştırma Düzeyi:",
+            ["ASM Bazlı", "Birim (AHB) Bazlı"],
+            horizontal=True,
+            key="trend_matris_kirilim_ilce"
+        )
+        matris_base_df = df_filtrelenmis_ay[
+            df_filtrelenmis_ay['İlçe'] == secilen_ilce
+        ].copy()
+
+    if matris_kirilim == "İlçe Bazlı":
+        group_cols = ['İlçe']
+        entity_col = 'İlçe'
+    elif matris_kirilim == "ASM Bazlı":
+        group_cols = ['İlçe', 'ASM Adı']
+        entity_col = 'ASM Adı'
+    else:
+        group_cols = ['İlçe', 'ASM Adı', 'Birim Adı']
+        entity_col = 'Birim Adı'
+
+    sirali_dosyalar_matris = sort_month_labels(matris_base_df['Dosya (Ay)'].unique().tolist())
+
+    if len(sirali_dosyalar_matris) >= 2 and not matris_base_df.empty:
+        temiz_ay_etiketleri = {}
+        gorulen_etiketler = set()
+        for fn in sirali_dosyalar_matris:
+            lbl = str(fn).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
+            if lbl in gorulen_etiketler:
+                lbl = str(fn).strip()
+            gorulen_etiketler.add(lbl)
+            temiz_ay_etiketleri[fn] = lbl
+
+        mat_grp_base = matris_base_df.groupby(group_cols + ['Dosya (Ay)'], as_index=False)[
+            ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
+        ].sum()
+        mat_grp_base['Ay_Etiket'] = mat_grp_base['Dosya (Ay)'].map(temiz_ay_etiketleri)
+        sirali_ay_sutunlari = [temiz_ay_etiketleri[fn] for fn in sirali_dosyalar_matris]
+
+        def _style_matrix_rate_cell(val):
+            if pd.isna(val):
+                return "color: #999999;"
+            if val >= 70.0:
+                return "background-color: #d4efdf; color: #145a32; font-weight: bold;"
+            if val < 50.0:
+                return "background-color: #fadbd8; color: #78281f; font-weight: bold;"
+            return ""
+
+        def _style_matrix_diff_cell(val):
+            if pd.isna(val):
+                return "color: #999999;"
+            if val > 0:
+                return "color: #1e8449; font-weight: bold;"
+            if val < 0:
+                return "color: #c0392b; font-weight: bold;"
+            return ""
+
+        def render_tarama_matris_ve_degisim(tarama_turu):
+            mat_grp = mat_grp_base.copy()
+            g_col = f"{tarama_turu} Gereken"
+            y_col = f"{tarama_turu} Yapılan"
+            mat_grp['Hedef_Oran'] = (mat_grp[y_col] / mat_grp[g_col] * 100).where(mat_grp[g_col] > 0)
+
+            mat_pivot = mat_grp.pivot(
+                index=group_cols,
+                columns='Ay_Etiket',
+                values='Hedef_Oran'
+            ).reset_index()
+
+            mevcut_ay_sutunlari = [c for c in sirali_ay_sutunlari if c in mat_pivot.columns]
+            mat_pivot = mat_pivot[group_cols + mevcut_ay_sutunlari].copy()
+
+            if len(mevcut_ay_sutunlari) >= 2:
+                prev_col = mevcut_ay_sutunlari[-2]
+                last_col = mevcut_ay_sutunlari[-1]
+                fark_col = "Son 2 Ay Farkı (Puan)"
+
+                mat_pivot[fark_col] = mat_pivot[last_col] - mat_pivot[prev_col]
+                mat_pivot = mat_pivot.sort_values(
+                    by=[last_col, entity_col],
+                    ascending=[False, True],
+                    na_position='last'
+                ).reset_index(drop=True)
+                mat_pivot.index += 1
+
+                karsilastirilabilir = mat_pivot[mat_pivot[fark_col].notna()].copy()
+                yukselenler = karsilastirilabilir[karsilastirilabilir[fark_col] > 0].sort_values(
+                    by=fark_col, ascending=False
+                ).head(5)
+                dusenler = karsilastirilabilir[karsilastirilabilir[fark_col] < 0].sort_values(
+                    by=fark_col, ascending=True
+                ).head(5)
+
+                st.caption(f"**{prev_col}** → **{last_col}** dönemi arası puan değişimi özeti ({tarama_turu}):")
+                col_yuksel, col_dus = st.columns(2)
+
+                with col_yuksel:
+                    st.markdown("##### 📈 Ayın En Çok Yükselenleri (İlk 5)")
+                    if yukselenler.empty:
+                        st.info("Son ayda puan artışı gösteren birim bulunamadı.")
+                    else:
+                        for _, r in yukselenler.iterrows():
+                            baslik_etiket = (
+                                f"{r[entity_col]} ({r['İlçe']})"
+                                if entity_col != 'İlçe'
+                                else str(r[entity_col])
+                            )
+                            st.metric(
+                                label=baslik_etiket,
+                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                delta=f"+{r[fark_col]:.2f} puan"
+                            )
+
+                with col_dus:
+                    st.markdown("##### 📉 Ayın En Çok Düşenleri (İlk 5)")
+                    if dusenler.empty:
+                        st.info("Son ayda puan düşüşü yaşayan birim bulunamadı.")
+                    else:
+                        for _, r in dusenler.iterrows():
+                            baslik_etiket = (
+                                f"{r[entity_col]} ({r['İlçe']})"
+                                if entity_col != 'İlçe'
+                                else str(r[entity_col])
+                            )
+                            st.metric(
+                                label=baslik_etiket,
+                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
+                                delta=f"{r[fark_col]:.2f} puan"
+                            )
+
+                st.markdown(f"##### 📋 Aylık Performans Matrisi ({matris_kirilim} | {tarama_turu})")
+
+                format_dict = {c: "{:.2f}%" for c in mevcut_ay_sutunlari}
+                format_dict[fark_col] = "{:+.2f}"
+
+                styler_matris = mat_pivot.style.format(format_dict, na_rep="-")
+                if len(mat_pivot) <= 300:
+                    for c in mevcut_ay_sutunlari:
+                        styler_matris = styler_matris.apply(
+                            lambda col: [_style_matrix_rate_cell(v) for v in col], subset=[c]
+                        )
+                    styler_matris = styler_matris.apply(
+                        lambda col: [_style_matrix_diff_cell(v) for v in col], subset=[fark_col]
+                    )
+                st.dataframe(styler_matris, use_container_width=True)
+
+                matris_pdf_df = mat_pivot.copy()
+                for c in mevcut_ay_sutunlari:
+                    matris_pdf_df[c] = matris_pdf_df[c].apply(lambda x: f"%{x:.2f}" if pd.notna(x) else "-")
+                matris_pdf_df[fark_col] = matris_pdf_df[fark_col].apply(lambda x: f"{x:+.2f}" if pd.notna(x) else "-")
+
+                c_mat_ex, c_mat_pdf = st.columns(2)
+                with c_mat_ex:
+                    st.download_button(
+                        label=f"📥 Excel İndir ({tarama_turu} Matrisi)",
+                        data=get_excel(mat_pivot),
+                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.xlsx",
+                        key=f"trend_matris_excel_btn_{tarama_turu}"
+                    )
+                with c_mat_pdf:
+                    render_on_demand_pdf_button(
+                        df_pdf=matris_pdf_df,
+                        title=f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})",
+                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.pdf",
+                        button_label=f"📄 PDF İndir ({tarama_turu} Matrisi)",
+                        key=f"trend_matris_pdf_btn_{tarama_turu}_{matris_kirilim}",
+                        ust_bilgi_b64=ust_bilgi_b64,
+                    )
+
+        subtab_tr_m, subtab_tr_s, subtab_tr_k = st.tabs([
+            "🎀 Mamografi",
+            "🎗️ Serviks",
+            "🧬 Kolorektal"
+        ])
+
+        with subtab_tr_m:
+            render_tarama_matris_ve_degisim("Mamografi")
+        with subtab_tr_s:
+            render_tarama_matris_ve_degisim("Serviks")
+        with subtab_tr_k:
+            render_tarama_matris_ve_degisim("Kolorektal")
+
+
+@fragment_decorator
+def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b64):
+    st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
+    st.markdown("Bu sekmede, seçilen ilçe ve aylar kapsamında **birim özelinde hangi aylarda sıfır tarama yapıldığı** ve **kaç kez sıfır alındığı** tarama türüne göre ayrı sekmelerde listelenmektedir.")
+    
+    if secilen_ilce != "Tüm İlçeler":
+        acil_df_base = df_filtrelenmis_ay[df_filtrelenmis_ay['İlçe'] == secilen_ilce].copy()
+    else:
+        acil_df_base = df_filtrelenmis_ay.copy()
+
+    def clean_month_name_acil(filename):
+        return str(filename).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
+
+    def acil_tarama_tablosu_goster(tarama_turu):
+        yapilan_col = f"{tarama_turu} Yapılan"
+        gereken_col = f"{tarama_turu} Gereken"
+
+        df_zero = acil_df_base[acil_df_base[yapilan_col] == 0].copy()
+
+        if df_zero.empty:
+            st.success(f"🎉 Tebrikler! Seçilen kriterlerde **{tarama_turu}** taraması sıfır olan birim bulunmuyor.")
+            return
+
+        month_order_map_acil = build_month_order_map(df_zero['Dosya (Ay)'].tolist())
+        df_zero['Ay_Sira'] = df_zero['Dosya (Ay)'].map(month_order_map_acil)
+        df_zero['Ay_Temiz'] = df_zero['Dosya (Ay)'].apply(clean_month_name_acil)
+        df_zero = df_zero.sort_values(['Ay_Sira', 'Dosya (Ay)'])
+
+        df_birim_ozet = df_zero.groupby(['İlçe', 'ASM Adı', 'Birim Adı', 'Birim ID'], as_index=False).agg(
+            **{
+                'Sıfır Olduğu Ay Sayısı': ('Dosya (Ay)', 'nunique'),
+                'Sıfır Olduğu Aylar': ('Ay_Temiz', lambda x: ', '.join(dict.fromkeys(x))),
+                'Toplam Gereken Hedef': (gereken_col, 'sum')
+            }
+        )
+
+        df_birim_ozet = df_birim_ozet.sort_values(
+            by=['Sıfır Olduğu Ay Sayısı', 'Toplam Gereken Hedef', 'İlçe', 'ASM Adı', 'Birim Adı'],
+            ascending=[False, False, True, True, True]
+        ).reset_index(drop=True)
+        df_birim_ozet.index += 1
+
+        st.warning(
+            f"⚠️ **{tarama_turu}** taramasında toplam **{len(df_birim_ozet)}** birimin "
+            f"en az 1 ayda sıfır tarama yaptığı tespit edildi."
+        )
+
+        styler_acil = df_birim_ozet.style.format({
+            'Sıfır Olduğu Ay Sayısı': "{:.0f}",
+            'Toplam Gereken Hedef': "{:.0f}"
+        })
+        styler_acil = style_gradient_safe(styler_acil, 'Sıfır Olduğu Ay Sayısı', cmap_type='Reds')
+        st.dataframe(styler_acil, use_container_width=True)
+
+        col_ex, col_pdf = st.columns(2)
+        with col_ex:
+            st.download_button(
+                f"📥 Excel İndir ({tarama_turu} Sıfır Listesi)",
+                data=get_excel(df_birim_ozet),
+                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.xlsx",
+                key=f"acil_excel_btn_{tarama_turu}"
+            )
+        with col_pdf:
+            render_on_demand_pdf_button(
+                df_pdf=df_birim_ozet,
+                title=f"{tarama_turu} - Acil Müdahale Sıfır Tarama Birimleri",
+                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.pdf",
+                button_label=f"📄 PDF İndir ({tarama_turu} Sıfır Listesi)",
+                key=f"acil_pdf_btn_{tarama_turu}_{secilen_ilce}",
+                ust_bilgi_b64=ust_bilgi_b64,
+            )
+
+    subtab_m, subtab_s, subtab_k = st.tabs([
+        "🎀 Mamografi Sıfır Taramalar",
+        "🎗️ Serviks Sıfır Taramalar",
+        "🧬 Kolorektal Sıfır Taramalar"
+    ])
+
+    with subtab_m:
+        acil_tarama_tablosu_goster("Mamografi")
+    with subtab_s:
+        acil_tarama_tablosu_goster("Serviks")
+    with subtab_k:
+        acil_tarama_tablosu_goster("Kolorektal")
+
+
 st.title("📊 KAN-TAR Analiz Sistemi")
 
 asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
@@ -1591,7 +2166,14 @@ if yuklenen_dosyalar:
                 with col1:
                     st.download_button("📥 Excel İndir (İlçe)", data=get_excel(ilce_grup_sirali), file_name=f"{tarama_turu}_Ilce_Siralama.xlsx", key=f"{tarama_turu}_ilce_ex")
                 with col2:
-                    st.download_button("📄 PDF İndir (İlçe)", data=get_pdf(ilce_grup_pdf, f"{ilce_baslik} - {tarama_turu} İlçe Sıralaması", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_Ilce_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_ilce_pdf")
+                    render_on_demand_pdf_button(
+                        df_pdf=ilce_grup_pdf,
+                        title=f"{ilce_baslik} - {tarama_turu} İlçe Sıralaması",
+                        file_name=f"{tarama_turu}_Ilce_Siralama.pdf",
+                        button_label="📄 PDF İndir (İlçe)",
+                        key=f"{tarama_turu}_ilce_pdf_{secilen_ilce}",
+                        ust_bilgi_b64=ust_bilgi_b64,
+                    )
                 
                 st.markdown("---")
 
@@ -1641,7 +2223,14 @@ if yuklenen_dosyalar:
                 with col3:
                     st.download_button("📥 Excel İndir (ASM)", data=get_excel(asm_grup_sirali), file_name=f"{tarama_turu}_ASM_Siralama.xlsx", key=f"{tarama_turu}_asm_ex")
                 with col4:
-                    st.download_button("📄 PDF İndir (ASM)", data=get_pdf(asm_grup_pdf, f"{ilce_baslik} - {tarama_turu} ASM Sıralaması", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_ASM_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_asm_pdf")
+                    render_on_demand_pdf_button(
+                        df_pdf=asm_grup_pdf,
+                        title=f"{ilce_baslik} - {tarama_turu} ASM Sıralaması",
+                        file_name=f"{tarama_turu}_ASM_Siralama.pdf",
+                        button_label="📄 PDF İndir (ASM)",
+                        key=f"{tarama_turu}_asm_pdf_{secilen_ilce}_{min_oran}_{max_oran}",
+                        ust_bilgi_b64=ust_bilgi_b64,
+                    )
 
                 st.markdown("---")
 
@@ -1672,7 +2261,14 @@ if yuklenen_dosyalar:
                     with col5:
                         st.download_button("📥 Excel İndir (Birim)", data=get_excel(gosterilecek_df), file_name=f"{tarama_turu}_Birim_Siralama.xlsx", key=f"{tarama_turu}_birim_ex")
                     with col6:
-                        st.download_button("📄 PDF İndir (Birim)", data=get_pdf(gosterilecek_pdf, f"{ilce_baslik} - {tarama_turu} Birim Bazlı Sıralama", ust_bilgi_b64=ust_bilgi_b64), file_name=f"{tarama_turu}_Birim_Siralama.pdf", mime="application/pdf", key=f"{tarama_turu}_birim_pdf")
+                        render_on_demand_pdf_button(
+                            df_pdf=gosterilecek_pdf,
+                            title=f"{ilce_baslik} - {tarama_turu} Birim Bazlı Sıralama",
+                            file_name=f"{tarama_turu}_Birim_Siralama.pdf",
+                            button_label="📄 PDF İndir (Birim)",
+                            key=f"{tarama_turu}_birim_pdf_{secilen_ilce}_{min_oran}_{max_oran}",
+                            ust_bilgi_b64=ust_bilgi_b64,
+                        )
 
             with tab1:
                 tablo_goster("Mamografi")
@@ -1682,524 +2278,30 @@ if yuklenen_dosyalar:
                 tablo_goster("Kolorektal")
                 
             with tab4:
-                sirali_ay_isimleri = sort_month_labels(secilen_aylar)
-                logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
-
-                def render_istanbul_yonetici_ozeti_bolumu(key_prefix="main"):
-                    st.subheader("🏛️ İstanbul İl Geneli Yönetici Özeti Raporu (PDF)")
-                    st.markdown(
-                        f"Seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında İstanbul genelindeki tüm ilçelerin "
-                        "**3 tarama türündeki (Mamografi, Serviks, Kolorektal) il geneli sayı ve oranlarını**, **%70 hedef "
-                        "barajını geçen ilçe özetini** ve **tüm ilçelerin karşılaştırmalı il sıralamalarını** grafikler ve "
-                        "tablolarla tek bir yönetici özeti PDF dosyası olarak indirebilirsiniz."
-                    )
-                    with st.spinner("İstanbul İl Geneli Yönetici Özeti PDF hazırlanıyor..."):
-                        il_ozet_pdf = get_istanbul_yonetici_ozeti_pdf(
-                            df,
-                            secilen_aylar,
-                            logo_b64=kantar_logo_b64,
-                            ust_bilgi_b64=ust_bilgi_b64,
-                            hazirlayan_birim=hazirlayan_birim_input,
-                            sunulacak_makam=sunulacak_makam_input,
-                        )
-
-                    st.download_button(
-                        label="📥 İstanbul İl Geneli Yönetici Özeti İndir (PDF)",
-                        data=il_ozet_pdf,
-                        file_name="Istanbul_Il_Geneli_KANTAR_Yonetici_Ozeti.pdf",
-                        mime="application/pdf",
-                        key=f"istanbul_yonetici_ozeti_pdf_btn_{key_prefix}"
-                    )
-
-                if secilen_ilce == "Tüm İlçeler":
-                    render_istanbul_yonetici_ozeti_bolumu(key_prefix="all")
-
-                    st.markdown("---")
-                    st.subheader("📦 Tüm İlçeler İçin Toplu PDF Raporu (.ZIP)")
-                    
-                    mevcut_ilceler = sorted([
-                        ilce for ilce in df['İlçe'].unique() 
-                        if ilce != "Diğer/Kurum Tabiplikleri"
-                    ])
-                    
-                    st.markdown(
-                        f"Sol menüden belirli bir ilçe seçilmediği için seçili **{', '.join(sirali_ay_isimleri)}** dönemleri kapsamında "
-                        f"veride yer alan **{len(mevcut_ilceler)} ilçenin** tamamına ait ayrı ayrı hazırlanmış Türkçe karakter uyumlu "
-                        "PDF raporlarını tek bir `.zip` arşiv dosyası olarak oluşturup indirebilirsiniz."
-                    )
-
-                    zip_cache_key = f"toplu_zip_v8_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}"
-
-                    if st.button("📦 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)", key="toplu_zip_olustur_btn"):
-                        if not mevcut_ilceler:
-                            st.warning("Rapor oluşturulacak geçerli ilçe verisi bulunamadı.")
-                        else:
-                            progress_bar = st.progress(0)
-                            status_text = st.empty()
-                            zip_buffer = io.BytesIO()
-                            
-                            with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                                toplam_ilce = len(mevcut_ilceler)
-                                for idx, ilce_adi in enumerate(mevcut_ilceler, start=1):
-                                    status_text.text(f"PDF hazırlanıyor ({idx}/{toplam_ilce}): {ilce_adi} İlçesi...")
-                                    ilce_pdf_bytes = get_ilce_rapor_pdf(
-                                        df,
-                                        ilce_adi,
-                                        secilen_aylar,
-                                        logo_b64=kantar_logo_b64,
-                                        ust_bilgi_b64=ust_bilgi_b64,
-                                        hazirlayan_birim=hazirlayan_birim_input,
-                                        sunulacak_makam=sunulacak_makam_input,
-                                    )
-                                    zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
-                                    progress_bar.progress(idx / toplam_ilce)
-                            
-                            status_text.empty()
-                            progress_bar.empty()
-                            st.session_state[zip_cache_key] = zip_buffer.getvalue()
-
-                    if zip_cache_key in st.session_state:
-                        st.success(f"✅ {len(mevcut_ilceler)} ilçe için PDF raporları arşivlendi ve indirilmeye hazır!")
-                        st.download_button(
-                            label="📥 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)",
-                            data=st.session_state[zip_cache_key],
-                            file_name="Tum_Ilceler_KANTAR_Raporlari.zip",
-                            mime="application/zip",
-                            key="toplu_zip_indir_btn"
-                        )
-                else:
-                    st.subheader(f"📑 {secilen_ilce} İlçesi Özel Değerlendirme Raporu")
-                    st.markdown(f"Bu rapor **{', '.join(sirali_ay_isimleri)}** dönemlerini kapsamaktadır.")
-                    st.markdown("Rapor İçeriği:")
-                    st.markdown("- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı")
-                    st.markdown("- **2.** 3 tarama türü için ASM'lerin **ilçe içi sırasını** ve **oranlarını** gösteren 3 ayrı grafik")
-                    st.markdown("- **3.** İlçeye bağlı tüm Aile Sağlığı Merkezlerinin (ASM) ve altındaki AHB birimlerinin **gereken**, **yapılan** tarama sayıları ile **başarı oranları**")
-                    st.markdown("- **%50'nin altında kalan oranlar için kırmızı uyarı vurgusu** ⚠️")
-                    
-                    with st.spinner("PDF Raporu Hazırlanıyor, lütfen bekleyin..."):
-                        pdf_data = get_ilce_rapor_pdf(
-                            df,
-                            secilen_ilce,
-                            secilen_aylar,
-                            logo_b64=kantar_logo_b64,
-                            ust_bilgi_b64=ust_bilgi_b64,
-                            hazirlayan_birim=hazirlayan_birim_input,
-                            sunulacak_makam=sunulacak_makam_input,
-                        )
-                    
-                    st.download_button(
-                        label=f"📥 {secilen_ilce} Raporunu İndir (PDF)",
-                        data=pdf_data,
-                        file_name=f"{secilen_ilce}_Ilce_KANTAR_Raporu.pdf",
-                        mime="application/pdf"
-                    )
-
-                    st.markdown("---")
-                    render_istanbul_yonetici_ozeti_bolumu(key_prefix="single")
-
-                    st.markdown("---")
-                    st.markdown(f"### 📊 {secilen_ilce} İlçesi - ASM İlçe İçi Sıralaması ve Oranları")
-                    ilce_detay_ui = df[df['İlçe'] == secilen_ilce].copy()
-
-                    for ikon, tarama_turu, renk_skalasi in [
-                        ("🎀", "Mamografi", "Blues"),
-                        ("🎗️", "Serviks", "Purples"),
-                        ("🧬", "Kolorektal", "Greens"),
-                    ]:
-                        asm_rank_df = build_ilce_asm_ranking_df(ilce_detay_ui, tarama_turu)
-                        if not asm_rank_df.empty:
-                            plot_rank_df = asm_rank_df.iloc[::-1]
-                            max_x_val = max(100, float(plot_rank_df['Oran (%)'].max()) * 1.15)
-                            fig_ilce_asm = px.bar(
-                                plot_rank_df,
-                                x='Oran (%)',
-                                y='Sıralı ASM Etiketi',
-                                orientation='h',
-                                text='Oran (%)',
-                                title=f"{ikon} {secilen_ilce} İlçesi - {tarama_turu} Taraması ASM İlçe İçi Sıralaması ve Oranları",
-                                color='Oran (%)',
-                                color_continuous_scale=renk_skalasi,
-                                labels={'Sıralı ASM Etiketi': 'İlçe İçi Sıra ve ASM Adı', 'Oran (%)': 'Başarı Oranı (%)'}
-                            )
-                            fig_ilce_asm.update_traces(texttemplate='%{text:.2f}%', textposition='outside')
-                            fig_ilce_asm.update_layout(
-                                xaxis_range=[0, max_x_val],
-                                height=max(320, len(plot_rank_df) * 34),
-                                showlegend=False
-                            )
-                            fig_ilce_asm.add_vline(
-                                x=70,
-                                line_dash="dash",
-                                line_color="red",
-                                line_width=2,
-                                annotation_text="Bakanlık %70 Alt Sınır Hedefi",
-                                annotation_position="top right"
-                            )
-                            st.plotly_chart(fig_ilce_asm, use_container_width=True)
+                render_ilce_bazli_rapor_fragment(
+                    df=df,
+                    secilen_ilce=secilen_ilce,
+                    secilen_aylar=secilen_aylar,
+                    kantar_logo_b64=kantar_logo_b64,
+                    ust_bilgi_b64=ust_bilgi_b64,
+                    hazirlayan_birim_input=hazirlayan_birim_input,
+                    sunulacak_makam_input=sunulacak_makam_input,
+                )
                     
             with tab5:
-                st.subheader("📈 Aylık Trend ve Gelişim Analizi")
-                
-                if len(secilen_aylar) < 2:
-                    st.info("Trend analizi yapabilmek için sol menüden en az 2 farklı ay (dosya) seçmelisiniz.")
-                else:
-                    if secilen_ilce == "Tüm İlçeler":
-                        st.markdown("**Tüm İstanbul Geneli Aylık Trend**")
-                        trend_df_raw = df_filtrelenmis_ay.copy()
-                        hedef_isim = "İstanbul Geneli"
-                    else:
-                        trend_df_raw = df_filtrelenmis_ay[df_filtrelenmis_ay['İlçe'] == secilen_ilce].copy()
-                        trend_seviyesi = st.radio("Trend Seviyesi Seçin:", ["İlçe Geneli", "Belirli Bir ASM"])
-                        
-                        if trend_seviyesi == "Belirli Bir ASM":
-                            asm_listesi = sorted(trend_df_raw['ASM Adı'].unique())
-                            secilen_asm_trend = st.selectbox("Analiz edilecek ASM'yi seçin:", asm_listesi)
-                            trend_df_raw = trend_df_raw[trend_df_raw['ASM Adı'] == secilen_asm_trend]
-                            hedef_isim = secilen_asm_trend
-                        else:
-                            hedef_isim = f"{secilen_ilce} İlçe Geneli"
-                    
-                    trend_grup = trend_df_raw.groupby('Dosya (Ay)')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
-                    
-                    month_order_map_trend = build_month_order_map(trend_grup['Dosya (Ay)'].tolist())
-                    trend_grup['Ay_Sira'] = trend_grup['Dosya (Ay)'].map(month_order_map_trend)
-                    trend_grup = trend_grup.sort_values('Ay_Sira').drop('Ay_Sira', axis=1).reset_index(drop=True)
-                    
-                    for t in ['Mamografi', 'Serviks', 'Kolorektal']:
-                        trend_grup[f'{t} Oranı (%)'] = (
-                            (trend_grup[f'{t} Yapılan'] / trend_grup[f'{t} Gereken'] * 100)
-                            .replace([float('inf'), float('-inf')], 0)
-                            .fillna(0)
-                        )
-                    
-                    trend_uzun_df = trend_grup.melt(
-                        id_vars=['Dosya (Ay)'],
-                        value_vars=['Mamografi Oranı (%)', 'Serviks Oranı (%)', 'Kolorektal Oranı (%)'],
-                        var_name='Tarama Türü',
-                        value_name='Başarı Oranı (%)'
-                    )
-                    max_y_trend = max(100, float(trend_uzun_df['Başarı Oranı (%)'].max()) * 1.12)
-
-                    st.markdown(f"#### 📊 {hedef_isim} - Tarama Oranları Değişimi")
-                    fig_trend = px.line(
-                        trend_uzun_df,
-                        x='Dosya (Ay)',
-                        y='Başarı Oranı (%)',
-                        color='Tarama Türü',
-                        markers=True,
-                        title=f"{hedef_isim} - Aylık Tarama Oranları Değişimi (Bakanlık %70 Alt Sınır Hedefi)"
-                    )
-                    fig_trend.update_layout(yaxis_range=[0, max_y_trend])
-                    fig_trend.add_hline(
-                        y=70,
-                        line_dash="dash",
-                        line_color="red",
-                        line_width=2,
-                        annotation_text="Bakanlık %70 Alt Sınır Hedefi",
-                        annotation_position="top right"
-                    )
-                    st.plotly_chart(fig_trend, use_container_width=True)
-                    
-                    st.markdown("#### 💡 Son Durum ve Otomatik İçgörüler")
-                    
-                    son_ay = trend_grup.iloc[-1]
-                    onceki_ay = trend_grup.iloc[-2]
-                    
-                    son_ay_isim = str(son_ay['Dosya (Ay)']).replace('.xlsx', '').replace('Birim Bazında', '').strip()
-                    onceki_ay_isim = str(onceki_ay['Dosya (Ay)']).replace('.xlsx', '').replace('Birim Bazında', '').strip()
-                    
-                    st.markdown(f"***{son_ay_isim}*** verileri ile ***{onceki_ay_isim}*** verilerinin karşılaştırması:")
-                    
-                    col_m, col_s, col_k = st.columns(3)
-                    
-                    def metric_goster(col, baslik, oran_kolon):
-                        guncel_deger = son_ay[oran_kolon]
-                        fark = son_ay[oran_kolon] - onceki_ay[oran_kolon]
-                        col.metric(
-                            label=baslik, 
-                            value=f"%{guncel_deger:.2f}", 
-                            delta=f"{fark:.2f}%"
-                        )
-                    
-                    metric_goster(col_m, "🎀 Mamografi", "Mamografi Oranı (%)")
-                    metric_goster(col_s, "🎗️ Serviks", "Serviks Oranı (%)")
-                    metric_goster(col_k, "🧬 Kolorektal", "Kolorektal Oranı (%)")
-
-                    st.markdown("---")
-                    st.markdown("#### 🚀 Ayın Yükselenleri / Düşenleri ve Aylık Performans Matrisi")
-
-                    if secilen_ilce == "Tüm İlçeler":
-                        matris_kirilim = st.radio(
-                            "Karşılaştırma Düzeyi:",
-                            ["İlçe Bazlı", "ASM Bazlı"],
-                            horizontal=True,
-                            key="trend_matris_kirilim_all"
-                        )
-                        matris_base_df = df_filtrelenmis_ay[
-                            df_filtrelenmis_ay['İlçe'] != "Diğer/Kurum Tabiplikleri"
-                        ].copy()
-                    else:
-                        matris_kirilim = st.radio(
-                            "Karşılaştırma Düzeyi:",
-                            ["ASM Bazlı", "Birim (AHB) Bazlı"],
-                            horizontal=True,
-                            key="trend_matris_kirilim_ilce"
-                        )
-                        matris_base_df = df_filtrelenmis_ay[
-                            df_filtrelenmis_ay['İlçe'] == secilen_ilce
-                        ].copy()
-
-                    if matris_kirilim == "İlçe Bazlı":
-                        group_cols = ['İlçe']
-                        entity_col = 'İlçe'
-                    elif matris_kirilim == "ASM Bazlı":
-                        group_cols = ['İlçe', 'ASM Adı']
-                        entity_col = 'ASM Adı'
-                    else:
-                        group_cols = ['İlçe', 'ASM Adı', 'Birim Adı']
-                        entity_col = 'Birim Adı'
-
-                    sirali_dosyalar_matris = sort_month_labels(matris_base_df['Dosya (Ay)'].unique().tolist())
-
-                    if len(sirali_dosyalar_matris) >= 2 and not matris_base_df.empty:
-                        temiz_ay_etiketleri = {}
-                        gorulen_etiketler = set()
-                        for fn in sirali_dosyalar_matris:
-                            lbl = str(fn).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
-                            if lbl in gorulen_etiketler:
-                                lbl = str(fn).strip()
-                            gorulen_etiketler.add(lbl)
-                            temiz_ay_etiketleri[fn] = lbl
-
-                        mat_grp_base = matris_base_df.groupby(group_cols + ['Dosya (Ay)'], as_index=False)[
-                            ['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']
-                        ].sum()
-                        mat_grp_base['Ay_Etiket'] = mat_grp_base['Dosya (Ay)'].map(temiz_ay_etiketleri)
-                        sirali_ay_sutunlari = [temiz_ay_etiketleri[fn] for fn in sirali_dosyalar_matris]
-
-                        def _style_matrix_rate_cell(val):
-                            if pd.isna(val):
-                                return "color: #999999;"
-                            if val >= 70.0:
-                                return "background-color: #d4efdf; color: #145a32; font-weight: bold;"
-                            if val < 50.0:
-                                return "background-color: #fadbd8; color: #78281f; font-weight: bold;"
-                            return ""
-
-                        def _style_matrix_diff_cell(val):
-                            if pd.isna(val):
-                                return "color: #999999;"
-                            if val > 0:
-                                return "color: #1e8449; font-weight: bold;"
-                            if val < 0:
-                                return "color: #c0392b; font-weight: bold;"
-                            return ""
-
-                        def render_tarama_matris_ve_degisim(tarama_turu):
-                            mat_grp = mat_grp_base.copy()
-                            g_col = f"{tarama_turu} Gereken"
-                            y_col = f"{tarama_turu} Yapılan"
-                            mat_grp['Hedef_Oran'] = (mat_grp[y_col] / mat_grp[g_col] * 100).where(mat_grp[g_col] > 0)
-
-                            mat_pivot = mat_grp.pivot(
-                                index=group_cols,
-                                columns='Ay_Etiket',
-                                values='Hedef_Oran'
-                            ).reset_index()
-
-                            mevcut_ay_sutunlari = [c for c in sirali_ay_sutunlari if c in mat_pivot.columns]
-                            mat_pivot = mat_pivot[group_cols + mevcut_ay_sutunlari].copy()
-
-                            if len(mevcut_ay_sutunlari) >= 2:
-                                prev_col = mevcut_ay_sutunlari[-2]
-                                last_col = mevcut_ay_sutunlari[-1]
-                                fark_col = "Son 2 Ay Farkı (Puan)"
-
-                                mat_pivot[fark_col] = mat_pivot[last_col] - mat_pivot[prev_col]
-                                mat_pivot = mat_pivot.sort_values(
-                                    by=[last_col, entity_col],
-                                    ascending=[False, True],
-                                    na_position='last'
-                                ).reset_index(drop=True)
-                                mat_pivot.index += 1
-
-                                karsilastirilabilir = mat_pivot[mat_pivot[fark_col].notna()].copy()
-                                yukselenler = karsilastirilabilir[karsilastirilabilir[fark_col] > 0].sort_values(
-                                    by=fark_col, ascending=False
-                                ).head(5)
-                                dusenler = karsilastirilabilir[karsilastirilabilir[fark_col] < 0].sort_values(
-                                    by=fark_col, ascending=True
-                                ).head(5)
-
-                                st.caption(f"**{prev_col}** → **{last_col}** dönemi arası puan değişimi özeti ({tarama_turu}):")
-                                col_yuksel, col_dus = st.columns(2)
-
-                                with col_yuksel:
-                                    st.markdown("##### 📈 Ayın En Çok Yükselenleri (İlk 5)")
-                                    if yukselenler.empty:
-                                        st.info("Son ayda puan artışı gösteren birim bulunamadı.")
-                                    else:
-                                        for _, r in yukselenler.iterrows():
-                                            baslik_etiket = (
-                                                f"{r[entity_col]} ({r['İlçe']})"
-                                                if entity_col != 'İlçe'
-                                                else str(r[entity_col])
-                                            )
-                                            st.metric(
-                                                label=baslik_etiket,
-                                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
-                                                delta=f"+{r[fark_col]:.2f} puan"
-                                            )
-
-                                with col_dus:
-                                    st.markdown("##### 📉 Ayın En Çok Düşenleri (İlk 5)")
-                                    if dusenler.empty:
-                                        st.info("Son ayda puan düşüşü yaşayan birim bulunamadı.")
-                                    else:
-                                        for _, r in dusenler.iterrows():
-                                            baslik_etiket = (
-                                                f"{r[entity_col]} ({r['İlçe']})"
-                                                if entity_col != 'İlçe'
-                                                else str(r[entity_col])
-                                            )
-                                            st.metric(
-                                                label=baslik_etiket,
-                                                value=f"%{r[last_col]:.2f} (Önceki: %{r[prev_col]:.2f})",
-                                                delta=f"{r[fark_col]:.2f} puan"
-                                            )
-
-                                st.markdown(f"##### 📋 Aylık Performans Matrisi ({matris_kirilim} | {tarama_turu})")
-
-                                format_dict = {c: "{:.2f}%" for c in mevcut_ay_sutunlari}
-                                format_dict[fark_col] = "{:+.2f}"
-
-                                styler_matris = mat_pivot.style.format(format_dict, na_rep="-")
-                                for c in mevcut_ay_sutunlari:
-                                    styler_matris = styler_matris.apply(
-                                        lambda col: [_style_matrix_rate_cell(v) for v in col], subset=[c]
-                                    )
-                                styler_matris = styler_matris.apply(
-                                    lambda col: [_style_matrix_diff_cell(v) for v in col], subset=[fark_col]
-                                )
-                                st.dataframe(styler_matris, use_container_width=True)
-
-                                matris_pdf_df = mat_pivot.copy()
-                                for c in mevcut_ay_sutunlari:
-                                    matris_pdf_df[c] = matris_pdf_df[c].apply(lambda x: f"%{x:.2f}" if pd.notna(x) else "-")
-                                matris_pdf_df[fark_col] = matris_pdf_df[fark_col].apply(lambda x: f"{x:+.2f}" if pd.notna(x) else "-")
-
-                                c_mat_ex, c_mat_pdf = st.columns(2)
-                                with c_mat_ex:
-                                    st.download_button(
-                                        label=f"📥 Excel İndir ({tarama_turu} Matrisi)",
-                                        data=get_excel(mat_pivot),
-                                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.xlsx",
-                                        key=f"trend_matris_excel_btn_{tarama_turu}"
-                                    )
-                                with c_mat_pdf:
-                                    st.download_button(
-                                        label=f"📄 PDF İndir ({tarama_turu} Matrisi)",
-                                        data=get_pdf(matris_pdf_df, f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})", ust_bilgi_b64=ust_bilgi_b64),
-                                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.pdf",
-                                        mime="application/pdf",
-                                        key=f"trend_matris_pdf_btn_{tarama_turu}"
-                                    )
-
-                        subtab_tr_m, subtab_tr_s, subtab_tr_k = st.tabs([
-                            "🎀 Mamografi",
-                            "🎗️ Serviks",
-                            "🧬 Kolorektal"
-                        ])
-
-                        with subtab_tr_m:
-                            render_tarama_matris_ve_degisim("Mamografi")
-                        with subtab_tr_s:
-                            render_tarama_matris_ve_degisim("Serviks")
-                        with subtab_tr_k:
-                            render_tarama_matris_ve_degisim("Kolorektal")
+                render_aylik_trend_fragment(
+                    df_filtrelenmis_ay=df_filtrelenmis_ay,
+                    secilen_ilce=secilen_ilce,
+                    secilen_aylar=secilen_aylar,
+                    ust_bilgi_b64=ust_bilgi_b64,
+                )
 
             with tab6:
-                st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
-                st.markdown("Bu sekmede, seçilen ilçe ve aylar kapsamında **birim özelinde hangi aylarda sıfır tarama yapıldığı** ve **kaç kez sıfır alındığı** tarama türüne göre ayrı sekmelerde listelenmektedir.")
-                
-                if secilen_ilce != "Tüm İlçeler":
-                    acil_df_base = df_filtrelenmis_ay[df_filtrelenmis_ay['İlçe'] == secilen_ilce].copy()
-                else:
-                    acil_df_base = df_filtrelenmis_ay.copy()
-
-                def clean_month_name_acil(filename):
-                    return str(filename).replace('.xlsx', '').replace('.xls', '').replace('Birim Bazında', '').strip()
-
-                def acil_tarama_tablosu_goster(tarama_turu):
-                    yapilan_col = f"{tarama_turu} Yapılan"
-                    gereken_col = f"{tarama_turu} Gereken"
-
-                    df_zero = acil_df_base[acil_df_base[yapilan_col] == 0].copy()
-
-                    if df_zero.empty:
-                        st.success(f"🎉 Tebrikler! Seçilen kriterlerde **{tarama_turu}** taraması sıfır olan birim bulunmuyor.")
-                        return
-
-                    month_order_map_acil = build_month_order_map(df_zero['Dosya (Ay)'].tolist())
-                    df_zero['Ay_Sira'] = df_zero['Dosya (Ay)'].map(month_order_map_acil)
-                    df_zero['Ay_Temiz'] = df_zero['Dosya (Ay)'].apply(clean_month_name_acil)
-                    df_zero = df_zero.sort_values(['Ay_Sira', 'Dosya (Ay)'])
-
-                    df_birim_ozet = df_zero.groupby(['İlçe', 'ASM Adı', 'Birim Adı', 'Birim ID'], as_index=False).agg(
-                        **{
-                            'Sıfır Olduğu Ay Sayısı': ('Dosya (Ay)', 'nunique'),
-                            'Sıfır Olduğu Aylar': ('Ay_Temiz', lambda x: ', '.join(dict.fromkeys(x))),
-                            'Toplam Gereken Hedef': (gereken_col, 'sum')
-                        }
-                    )
-
-                    df_birim_ozet = df_birim_ozet.sort_values(
-                        by=['Sıfır Olduğu Ay Sayısı', 'Toplam Gereken Hedef', 'İlçe', 'ASM Adı', 'Birim Adı'],
-                        ascending=[False, False, True, True, True]
-                    ).reset_index(drop=True)
-                    df_birim_ozet.index += 1
-
-                    st.warning(
-                        f"⚠️ **{tarama_turu}** taramasında toplam **{len(df_birim_ozet)}** birimin "
-                        f"en az 1 ayda sıfır tarama yaptığı tespit edildi."
-                    )
-
-                    styler_acil = df_birim_ozet.style.format({
-                        'Sıfır Olduğu Ay Sayısı': "{:.0f}",
-                        'Toplam Gereken Hedef': "{:.0f}"
-                    })
-                    styler_acil = style_gradient_safe(styler_acil, 'Sıfır Olduğu Ay Sayısı', cmap_type='Reds')
-                    st.dataframe(styler_acil, use_container_width=True)
-
-                    col_ex, col_pdf = st.columns(2)
-                    with col_ex:
-                        st.download_button(
-                            f"📥 Excel İndir ({tarama_turu} Sıfır Listesi)",
-                            data=get_excel(df_birim_ozet),
-                            file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.xlsx",
-                            key=f"acil_excel_btn_{tarama_turu}"
-                        )
-                    with col_pdf:
-                        st.download_button(
-                            f"📄 PDF İndir ({tarama_turu} Sıfır Listesi)",
-                            data=get_pdf(df_birim_ozet, f"{tarama_turu} - Acil Müdahale Sıfır Tarama Birimleri", ust_bilgi_b64=ust_bilgi_b64),
-                            file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.pdf",
-                            mime="application/pdf",
-                            key=f"acil_pdf_btn_{tarama_turu}"
-                        )
-
-                subtab_m, subtab_s, subtab_k = st.tabs([
-                    "🎀 Mamografi Sıfır Taramalar",
-                    "🎗️ Serviks Sıfır Taramalar",
-                    "🧬 Kolorektal Sıfır Taramalar"
-                ])
-
-                with subtab_m:
-                    acil_tarama_tablosu_goster("Mamografi")
-                with subtab_s:
-                    acil_tarama_tablosu_goster("Serviks")
-                with subtab_k:
-                    acil_tarama_tablosu_goster("Kolorektal")
+                render_acil_mudahale_fragment(
+                    df_filtrelenmis_ay=df_filtrelenmis_ay,
+                    secilen_ilce=secilen_ilce,
+                    ust_bilgi_b64=ust_bilgi_b64,
+                )
 
             with tab7:
                 st.subheader("🔍 Eşleşmeyen / Yeni AHB Birimleri Kontrolü")
