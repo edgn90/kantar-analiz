@@ -506,11 +506,12 @@ def _build_bilgi_notu_header_html(
 
 def _mapping_file_priority(path):
     """
-    GitHub deposunda birden fazla ASM_AHB_Eslestirme*.xlsx dosyası varsa
-    dosya adındaki yıl ve ay bilgisini (ör. KASIM_2026) önceliklendirerek en güncelini seçer.
+    GitHub deposunda birden fazla eşleştirme dosyası varsa önce güncel ilce_asm_ahb*.xlsx
+    dosyasını, ardından dosya adındaki yıl ve ay bilgisini önceliklendirerek en güncelini seçer.
     """
     base = os.path.basename(path)
     norm = normalize_tr_text(re.sub(r'\.(xlsx|xls)$', '', base, flags=re.IGNORECASE))
+    is_ilce_asm_ahb = 1 if 'ilce_asm_ahb' in norm else 0
     year_match = re.search(r'(20\d{2})', norm)
     year = int(year_match.group(1)) if year_match else 0
 
@@ -530,7 +531,7 @@ def _mapping_file_priority(path):
     except Exception:
         mtime = 0.0
 
-    return (year, month_num, mtime, base)
+    return (is_ilce_asm_ahb, year, month_num, mtime, base)
 
 
 def _parse_mapping_excel_source(source):
@@ -580,13 +581,36 @@ def load_asm_mapping_from_disk(candidate_signature):
         return None, {}, None
 
 
-def get_active_asm_mapping():
+@st.cache_data(show_spinner=False)
+def load_asm_mapping_from_bytes(raw_bytes, file_name):
+    try:
+        asm_dict, ilce_dict = _parse_mapping_excel_source(io.BytesIO(raw_bytes))
+        return asm_dict, ilce_dict, file_name
+    except Exception:
+        return None, {}, None
+
+
+def get_active_asm_mapping(uploaded_mapping=None):
     """
-    Proje (GitHub) klasöründeki ASM_AHB_Eslestirme*.xlsx dosyalarından
+    Önce kenar çubuğundan yüklenen güncel eşleştirme dosyasını, yoksa proje (GitHub)
+    klasöründeki ilce_asm_ahb*.xlsx (veya ASM_AHB_Eslestirme*.xlsx) dosyalarından
     en güncel olanını otomatik seçip yükler.
     """
-    candidates = glob.glob("ASM_AHB_Eslestirme*.xlsx") + glob.glob("ASM_AHB_Eslestirme*.xls")
-    candidates = [p for p in candidates if os.path.isfile(p) and not os.path.basename(p).startswith("~$")]
+    if uploaded_mapping is not None:
+        return load_asm_mapping_from_bytes(uploaded_mapping.getvalue(), uploaded_mapping.name)
+
+    patterns = [
+        "ilce_asm_ahb*.xlsx", "ilce_asm_ahb*.xls",
+        "ILCE_ASM_AHB*.xlsx", "ILCE_ASM_AHB*.xls",
+        "ASM_AHB_Eslestirme*.xlsx", "ASM_AHB_Eslestirme*.xls",
+    ]
+    seen = set()
+    candidates = []
+    for pat in patterns:
+        for p in glob.glob(pat):
+            if os.path.isfile(p) and not os.path.basename(p).startswith("~$") and p not in seen:
+                seen.add(p)
+                candidates.append(p)
     candidates.sort(key=_mapping_file_priority, reverse=True)
     signature = tuple((p, os.path.getmtime(p)) for p in candidates)
     return load_asm_mapping_from_disk(signature)
@@ -721,7 +745,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
     if asm_mapping:
         combined_df['ASM Adı'] = norm_birim_keys.map(asm_mapping).fillna("Bilinmeyen/Eksik ASM")
     else:
-        combined_df['ASM Adı'] = "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı"
+        combined_df['ASM Adı'] = "Sistemde ilce_asm_ahb.xlsx bulunamadı"
 
     ilceler_upper = [(d, d.upper().replace('İ', 'I')) for d in ISTANBUL_39_ILCELER]
 
@@ -1308,9 +1332,15 @@ def get_ilce_rapor_pdf(
     ilce_ozet = ilce_grup[ilce_grup['İlçe'] == secilen_ilce].iloc[0]
     ilce_detay = df[df['İlçe'] == secilen_ilce]
 
+    gecersiz_asm_etiketleri = {
+        "",
+        "Bilinmeyen/Eksik ASM",
+        "Sistemde ilce_asm_ahb.xlsx bulunamadı",
+        "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı",
+    }
     gecerli_asmler = [
         a for a in ilce_detay['ASM Adı'].dropna().unique()
-        if str(a).strip() not in ("", "Bilinmeyen/Eksik ASM", "Sistemde ASM_AHB_Eslestirme.xlsx bulunamadı")
+        if str(a).strip() not in gecersiz_asm_etiketleri
     ]
     asm_sayisi = len(gecerli_asmler)
     ahb_sayisi = safe_int(ilce_detay['Birim Adı'].nunique())
@@ -2018,13 +2048,13 @@ def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b6
 
 st.title("📊 KAN-TAR Analiz Sistemi")
 
-asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
-
 st.sidebar.header("1. Veri Yükleme")
 yuklenen_dosyalar = st.sidebar.file_uploader("KAN-TAR Excel Dosyalarını Yükleyin", type=["xlsx", "xls"], accept_multiple_files=True)
+yuklenen_eslestirme = st.sidebar.file_uploader("Güncel ASM-AHB Eşleştirme Listesi (ilce_asm_ahb.xlsx - Opsiyonel)", type=["xlsx", "xls"])
 yuklenen_ust_bilgi = st.sidebar.file_uploader("Üst Antet Görseli (ust_bilgi.png - Opsiyonel)", type=["png", "jpg", "jpeg"])
 yuklenen_logo = st.sidebar.file_uploader("İlçe Raporu Logosu (Opsiyonel)", type=["png", "jpg", "jpeg"])
 
+asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping(yuklenen_eslestirme)
 ust_bilgi_b64 = get_ust_bilgi_base64(yuklenen_ust_bilgi)
 kantar_logo_b64 = get_kantar_logo_base64(yuklenen_logo)
 
@@ -2283,7 +2313,7 @@ if yuklenen_dosyalar:
             with tab7:
                 st.subheader("🔍 Eşleşmeyen / Yeni AHB Birimleri Kontrolü")
                 if asm_mapping is None:
-                    st.warning("⚠️ Sistemde geçerli bir `ASM_AHB_Eslestirme*.xlsx` dosyası bulunamadığı için ASM eşleştirme kontrolü yapılamadı.")
+                    st.warning("⚠️ Sistemde geçerli bir `ilce_asm_ahb.xlsx` (veya `ASM_AHB_Eslestirme*.xlsx`) dosyası bulunamadığı için ASM eşleştirme kontrolü yapılamadı.")
                 else:
                     st.caption(f"Aktif eşleştirme kaynağı: **{aktif_eslestirme_adi}** ({len(asm_mapping):,} kayıtlı AHB birimi)")
                     eslesmeyen_ham = df_ham[df_ham['ASM Adı'] == "Bilinmeyen/Eksik ASM"].copy()
