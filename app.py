@@ -1040,7 +1040,7 @@ def _create_ilce_asm_chart_pillow_base64(asm_df, secilen_ilce, tarama_turu):
     matplotlib bulunmadığında Pillow ile Türkçe karakter destekli yatay sıralama grafiği çizer.
     """
     reg_path, bold_path = get_turkish_font_paths()
-    width = 1100
+    width = 1350
     row_h = 34
     top_pad = 55
     bottom_pad = 58
@@ -1116,16 +1116,16 @@ def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
 
     plot_df = asm_df.iloc[::-1]
     fig_height = min(10.5, max(2.4, len(plot_df) * 0.34))
-    fig, ax = plt.subplots(figsize=(8.2, fig_height), dpi=150)
+    fig, ax = plt.subplots(figsize=(11.5, fig_height), dpi=150)
 
     bar_colors = ['#2980b9' if val >= 70 else ('#f39c12' if val >= 50 else '#c0392b') for val in plot_df['Oran (%)']]
     bars = ax.barh(plot_df['Sıralı ASM Etiketi'], plot_df['Oran (%)'], color=bar_colors, height=0.62)
 
     ax.axvline(70, color='#d63031', linestyle='--', linewidth=1.4, label='Bakanlık %70 Alt Sınır Hedefi')
     ax.set_xlim(0, max(105, plot_df['Oran (%)'].max() + 14))
-    ax.set_xlabel('Başarı Oranı (%)', fontsize=8.5)
-    ax.set_title(f"{secilen_ilce} İlçesi - {tarama_turu} Taraması ASM İlçe İçi Sıralaması ve Oranları", fontsize=10, fontweight='bold', pad=8)
-    ax.tick_params(axis='both', labelsize=8)
+    ax.set_xlabel('Başarı Oranı (%)', fontsize=9)
+    ax.set_title(f"{secilen_ilce} İlçesi - {tarama_turu} Taraması ASM İlçe İçi Sıralaması ve Oranları", fontsize=11, fontweight='bold', pad=8)
+    ax.tick_params(axis='both', labelsize=8.5)
     ax.grid(axis='x', linestyle=':', alpha=0.5)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
@@ -1137,12 +1137,12 @@ def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
             f"%{val:.2f}",
             va='center',
             ha='left',
-            fontsize=8,
+            fontsize=8.5,
             fontweight='bold',
             color='#2c3e50'
         )
 
-    ax.legend(loc='lower right', fontsize=8, frameon=True)
+    ax.legend(loc='lower right', fontsize=8.5, frameon=True)
     plt.tight_layout()
 
     buf = io.BytesIO()
@@ -1596,7 +1596,7 @@ def get_ilce_rapor_pdf(
         if chart_b64:
             html_content += f"""
             <div class="chart-box">
-                <img src="data:image/png;base64,{chart_b64}" width="530" />
+                <img src="data:image/png;base64,{chart_b64}" width="538" />
             </div>
             """
 
