@@ -66,7 +66,88 @@ def normalize_tr_text(text):
         'Ö': 'o', 'ö': 'o',
         'Ç': 'c', 'ç': 'c',
     })
-    return s.translate(tr_map).lower()
+    s = s.translate(tr_map).lower()
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+
+_ILCE_NORM_LIST = sorted(
+    [(d, normalize_tr_text(d)) for d in ISTANBUL_39_ILCELER],
+    key=lambda x: len(x[1]),
+    reverse=True
+)
+
+
+def _canonicalize_ahb_key(text):
+    """
+    Farklı sistemlerden (SİNA, KAN-TAR, ilce_asm_ahb.xlsx) gelen AHB adlarını
+    ortak kanonik anahtara dönüştürür:
+    - Başındaki/sonundaki birim kodlarını ve hekim adlarını ayıklar
+    - 'İSTANBUL' ön ekini ve noktalama işaretlerini temizler
+    - 'EYÜP' / 'EYÜPSULTAN' farkını eşitler
+    - 'AİLE HEKİMLİĞİ BİRİMİ' / 'AİLE HEKİMLİĞİ' / 'AHB' ve 'NOLU' / 'NO' farklarını tek biçime getirir
+    """
+    norm = normalize_tr_text(text)
+    if not norm or norm == 'nan':
+        return ""
+    norm = re.sub(r'\([^)]*\)', ' ', norm)
+    norm = re.sub(r'\[[^\]]*\]', ' ', norm)
+    norm = re.sub(r'^\s*\d+(?:[.\-/]\d+)*\s*[-–—:/|]\s*', '', norm)
+    if any(sep in norm for sep in (' - ', ' – ', ' — ', ' / ', ' | ')):
+        parts = re.split(r'\s*(?:[-–—|/])\s*', norm)
+        ahb_parts = [p for p in parts if any(k in p for k in ('aile hekimligi', 'ahb', 'nolu'))]
+        if ahb_parts:
+            norm = ' '.join(ahb_parts)
+    norm = re.sub(r'[-–—.,:/|_]+', ' ', norm)
+    norm = re.sub(r'\s+', ' ', norm).strip()
+    norm = re.sub(r'^istanbul\s*', '', norm).strip()
+    norm = re.sub(r'\beyup\b', 'eyupsultan', norm)
+    norm = re.sub(r'\baile\s+hekimligi\s+birimi\b', 'ahb', norm)
+    norm = re.sub(r'\baile\s+hekimligi\b', 'ahb', norm)
+    norm = re.sub(r'\baile\s+hek\b', 'ahb', norm)
+    norm = re.sub(r'\bno\s*lu\b', 'nolu', norm)
+    norm = re.sub(r'(\d+)\s+no\b', r'\1 nolu', norm)
+    norm = re.sub(r'(\d+)\s+ahb\b', r'\1 nolu ahb', norm)
+    norm = re.sub(r'\s+', ' ', norm).strip()
+    return norm
+
+
+def _extract_district_and_ahb_no(text, ilce_hint=None):
+    """
+    Metinden İstanbul ilçe adını (normalize edilmiş) ve AHB birim numarasını çıkarır.
+    """
+    norm = normalize_tr_text(text)
+    if not norm or norm == 'nan':
+        return None, None
+
+    detected_ilce_norm = None
+    if ilce_hint:
+        h_norm = normalize_tr_text(ilce_hint)
+        if h_norm == 'eyup':
+            h_norm = 'eyupsultan'
+        for _, d_norm in _ILCE_NORM_LIST:
+            if d_norm == h_norm:
+                detected_ilce_norm = d_norm
+                break
+
+    if detected_ilce_norm is None:
+        cleaned_for_ilce = re.sub(r'^istanbul\s*', '', norm)
+        for _, d_norm in _ILCE_NORM_LIST:
+            if d_norm in cleaned_for_ilce:
+                detected_ilce_norm = d_norm
+                break
+        if detected_ilce_norm is None and re.search(r'\beyup\b', cleaned_for_ilce):
+            detected_ilce_norm = 'eyupsultan'
+
+    cleaned_num_text = re.sub(r'^\s*\d+(?:[.\-/]\d+)*\s*[-–—:/|]\s*', '', norm)
+    m = re.search(r'(\d+)\s*\.?\s*(?:nolu|no\s*lu|no\b|aile\s*hekimligi|aile\s*hek\b|ahb\b)', cleaned_num_text)
+    if m:
+        ahb_no = int(m.group(1))
+    else:
+        nums = re.findall(r'\d+', cleaned_num_text)
+        ahb_no = int(nums[-1]) if nums else None
+
+    return detected_ilce_norm, ahb_no
 
 
 def _tr_title_district(val):
@@ -536,8 +617,8 @@ def _mapping_file_priority(path):
 
 def _parse_mapping_excel_source(source):
     """
-    Eşleştirme Excel'indeki tüm sayfaları okur; ASM sütunu boş olan ('Eşleşmeyenler' vb.)
-    satırları ayıklayarak yalnızca geçerli ASM ve İlçe eşleştirme sözlüklerini döndürür.
+    Eşleştirme Excel'indeki tüm sayfaları okur ve 3 katmanlı (Tam Eşleşme, Kanonik İsim
+    Eşleşmesi ve (İlçe, AHB No) Birleşik Anahtar Eşleşmesi) ASM ve İlçe sözlüklerini üretir.
     """
     sheets = pd.read_excel(source, sheet_name=None)
     df_map = pd.concat(sheets.values(), ignore_index=True)
@@ -556,17 +637,61 @@ def _parse_mapping_excel_source(source):
         (valid_asm[asm_col].str.lower() != 'nan')
     ]
 
-    asm_dict = dict(zip(valid_asm[ahb_col].apply(normalize_tr_text), valid_asm[asm_col]))
+    exact_asm = {}
+    canon_asm = {}
+    ilce_no_asm = {}
 
-    ilce_dict = {}
+    for _, r in valid_asm.iterrows():
+        ahb_raw = r[ahb_col]
+        asm_raw = r[asm_col]
+        ilce_hint = r[ilce_col] if (ilce_col and ilce_col in df_map.columns and pd.notna(r[ilce_col])) else None
+
+        n_key = normalize_tr_text(ahb_raw)
+        if n_key:
+            exact_asm[n_key] = asm_raw
+
+        c_key = _canonicalize_ahb_key(ahb_raw)
+        if c_key:
+            canon_asm[c_key] = asm_raw
+
+        d_norm, a_no = _extract_district_and_ahb_no(ahb_raw, ilce_hint=ilce_hint)
+        if d_norm and a_no is not None:
+            ilce_no_asm[(d_norm, a_no)] = asm_raw
+
+    exact_ilce = {}
+    canon_ilce = {}
+    ilce_no_ilce = {}
+
     if ilce_col and ilce_col in df_map.columns:
         valid_ilce = df_map[df_map[ahb_col].notna() & df_map[ilce_col].notna()].copy()
         for _, r in valid_ilce.iterrows():
             d_clean = _tr_title_district(r[ilce_col])
             if d_clean:
-                ilce_dict[normalize_tr_text(str(r[ahb_col]).strip())] = d_clean
+                if normalize_tr_text(d_clean) == 'eyup':
+                    d_clean = 'Eyüpsultan'
+                ahb_raw = str(r[ahb_col]).strip()
+                n_key = normalize_tr_text(ahb_raw)
+                if n_key:
+                    exact_ilce[n_key] = d_clean
+                c_key = _canonicalize_ahb_key(ahb_raw)
+                if c_key:
+                    canon_ilce[c_key] = d_clean
+                d_norm, a_no = _extract_district_and_ahb_no(ahb_raw, ilce_hint=d_clean)
+                if d_norm and a_no is not None:
+                    ilce_no_ilce[(d_norm, a_no)] = d_clean
 
-    return asm_dict, ilce_dict
+    asm_bundle = {
+        'exact': exact_asm,
+        'canon': canon_asm,
+        'ilce_no': ilce_no_asm,
+        'count': len(exact_asm),
+    }
+    ilce_bundle = {
+        'exact': exact_ilce,
+        'canon': canon_ilce,
+        'ilce_no': ilce_no_ilce,
+    }
+    return asm_bundle, ilce_bundle
 
 
 @st.cache_data(show_spinner=False)
@@ -575,8 +700,8 @@ def load_asm_mapping_from_disk(candidate_signature):
         if not candidate_signature:
             return None, {}, None
         target_path = candidate_signature[0][0]
-        asm_dict, ilce_dict = _parse_mapping_excel_source(target_path)
-        return asm_dict, ilce_dict, os.path.basename(target_path)
+        asm_bundle, ilce_bundle = _parse_mapping_excel_source(target_path)
+        return asm_bundle, ilce_bundle, os.path.basename(target_path)
     except Exception:
         return None, {}, None
 
@@ -584,8 +709,8 @@ def load_asm_mapping_from_disk(candidate_signature):
 @st.cache_data(show_spinner=False)
 def load_asm_mapping_from_bytes(raw_bytes, file_name):
     try:
-        asm_dict, ilce_dict = _parse_mapping_excel_source(io.BytesIO(raw_bytes))
-        return asm_dict, ilce_dict, file_name
+        asm_bundle, ilce_bundle = _parse_mapping_excel_source(io.BytesIO(raw_bytes))
+        return asm_bundle, ilce_bundle, file_name
     except Exception:
         return None, {}, None
 
@@ -642,7 +767,12 @@ def load_data(files, asm_mapping, ilce_mapping=None):
                 
                 temp_df = pd.DataFrame()
                 temp_df['Birim Adı'] = df_pivot['birim adi']
-                temp_df['Birim ID'] = temp_df['Birim Adı'].astype(str).str.extract(r'(\d+)\s+Nolu').fillna("Bilinmiyor")
+                temp_df['Birim ID'] = (
+                    temp_df['Birim Adı']
+                    .astype(str)
+                    .str.extract(r'(\d+)\s*\.?(?:Nolu|No\b|AHB|Aile\s*Hek)', flags=re.IGNORECASE)[0]
+                    .fillna("Bilinmiyor")
+                )
                 temp_df['Dosya (Ay)'] = dosya_adi
                 
                 def get_col(df, keyword, val_type):
@@ -696,7 +826,12 @@ def load_data(files, asm_mapping, ilce_mapping=None):
             raise ValueError(f"'{dosya_adi}' dosyası geçerli bir KAN-TAR tablosu formatında değil (Eksik sütunlar: {', '.join(eksik_kolonlar)}).")
 
         if 'Birim ID' not in df_old.columns:
-            df_old['Birim ID'] = df_old['Birim Adı'].astype(str).str.extract(r'(\d+)\s+Nolu').fillna("Bilinmiyor")
+            df_old['Birim ID'] = (
+                df_old['Birim Adı']
+                .astype(str)
+                .str.extract(r'(\d+)\s*\.?(?:Nolu|No\b|AHB|Aile\s*Hek)', flags=re.IGNORECASE)[0]
+                .fillna("Bilinmiyor")
+            )
         
         for t in ['Mamografi', 'Serviks', 'Kolorektal']:
             gereken = (
@@ -739,20 +874,57 @@ def load_data(files, asm_mapping, ilce_mapping=None):
         )
 
     unique_birimler = combined_df['Birim Adı'].unique()
-    unique_norm_map = {b: normalize_tr_text(b) for b in unique_birimler}
-    norm_birim_keys = combined_df['Birim Adı'].map(unique_norm_map)
-    
-    if asm_mapping:
-        combined_df['ASM Adı'] = norm_birim_keys.map(asm_mapping).fillna("Bilinmeyen/Eksik ASM")
-    else:
-        combined_df['ASM Adı'] = "Sistemde ilce_asm_ahb.xlsx bulunamadı"
-
     ilceler_upper = [(d, d.upper().replace('İ', 'I')) for d in ISTANBUL_39_ILCELER]
 
-    def get_district_unique(birim_adi):
-        norm_key = unique_norm_map[birim_adi]
-        if norm_key in ilce_mapping:
-            return ilce_mapping[norm_key]
+    # Eşleştirme sözlüklerini katmanlı yapıya hazırla
+    if isinstance(asm_mapping, dict) and 'exact' in asm_mapping:
+        exact_asm = asm_mapping['exact']
+        canon_asm = asm_mapping['canon']
+        ilce_no_asm = asm_mapping['ilce_no']
+        has_asm_map = True
+    elif isinstance(asm_mapping, dict) and len(asm_mapping) > 0:
+        exact_asm = asm_mapping
+        canon_asm = {}
+        ilce_no_asm = {}
+        has_asm_map = True
+    else:
+        exact_asm, canon_asm, ilce_no_asm = {}, {}, {}
+        has_asm_map = False
+
+    if isinstance(ilce_mapping, dict) and 'exact' in ilce_mapping:
+        exact_ilce = ilce_mapping['exact']
+        canon_ilce = ilce_mapping['canon']
+        ilce_no_ilce = ilce_mapping['ilce_no']
+    elif isinstance(ilce_mapping, dict):
+        exact_ilce = ilce_mapping
+        canon_ilce, ilce_no_ilce = {}, {}
+    else:
+        exact_ilce, canon_ilce, ilce_no_ilce = {}, {}, {}
+
+    def resolve_asm_for_unique(birim_adi):
+        if not has_asm_map:
+            return "Sistemde ilce_asm_ahb.xlsx bulunamadı"
+        n_key = normalize_tr_text(birim_adi)
+        if n_key in exact_asm:
+            return exact_asm[n_key]
+        c_key = _canonicalize_ahb_key(birim_adi)
+        if c_key in canon_asm:
+            return canon_asm[c_key]
+        d_norm, a_no = _extract_district_and_ahb_no(birim_adi)
+        if d_norm and a_no is not None and (d_norm, a_no) in ilce_no_asm:
+            return ilce_no_asm[(d_norm, a_no)]
+        return "Bilinmeyen/Eksik ASM"
+
+    def resolve_district_for_unique(birim_adi):
+        n_key = normalize_tr_text(birim_adi)
+        if n_key in exact_ilce:
+            return exact_ilce[n_key]
+        c_key = _canonicalize_ahb_key(birim_adi)
+        if c_key in canon_ilce:
+            return canon_ilce[c_key]
+        d_norm, a_no = _extract_district_and_ahb_no(birim_adi)
+        if d_norm and a_no is not None and (d_norm, a_no) in ilce_no_ilce:
+            return ilce_no_ilce[(d_norm, a_no)]
         birim_adi_upper = birim_adi.upper().replace('İ', 'I')
         for d, d_up in ilceler_upper:
             if d_up in birim_adi_upper:
@@ -761,7 +933,10 @@ def load_data(files, asm_mapping, ilce_mapping=None):
             return "Eyüpsultan"
         return "Diğer/Kurum Tabiplikleri"
 
-    birim_to_district = {b: get_district_unique(b) for b in unique_birimler}
+    birim_to_asm = {b: resolve_asm_for_unique(b) for b in unique_birimler}
+    birim_to_district = {b: resolve_district_for_unique(b) for b in unique_birimler}
+
+    combined_df['ASM Adı'] = combined_df['Birim Adı'].map(birim_to_asm)
     combined_df['İlçe'] = combined_df['Birim Adı'].map(birim_to_district)
     return combined_df
 
@@ -2315,7 +2490,13 @@ if yuklenen_dosyalar:
                 if asm_mapping is None:
                     st.warning("⚠️ Sistemde geçerli bir `ilce_asm_ahb.xlsx` (veya `ASM_AHB_Eslestirme*.xlsx`) dosyası bulunamadığı için ASM eşleştirme kontrolü yapılamadı.")
                 else:
-                    st.caption(f"Aktif eşleştirme kaynağı: **{aktif_eslestirme_adi}** ({len(asm_mapping):,} kayıtlı AHB birimi)")
+                    kayit_sayisi = asm_mapping.get('count', len(asm_mapping)) if isinstance(asm_mapping, dict) else len(asm_mapping)
+                    toplam_ahb_veride = safe_int(df_ham['Birim Adı'].nunique())
+                    eslesen_ahb_veride = max(0, toplam_ahb_veride - eslesmeyen_sayisi)
+                    st.caption(
+                        f"Aktif eşleştirme kaynağı: **{aktif_eslestirme_adi}** ({kayit_sayisi:,} kayıtlı AHB | "
+                        f"Yüklenen veride {eslesen_ahb_veride:,} eşleşti, {eslesmeyen_sayisi:,} eşleşmedi)"
+                    )
                     eslesmeyen_ham = df_ham[df_ham['ASM Adı'] == "Bilinmeyen/Eksik ASM"].copy()
                     if eslesmeyen_ham.empty:
                         st.success(f"🎉 Tebrikler! Yüklenen dosyalardaki tüm AHB birimleri `{aktif_eslestirme_adi}` listesiyle eksiksiz eşleşti.")
