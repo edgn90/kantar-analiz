@@ -821,6 +821,102 @@ def load_birinci_basamak_mamografi(files):
 
 
 @st.cache_data(show_spinner=False)
+def load_birinci_basamak_hpv(files):
+    """
+    1. Basamak HPV tarama Excel dosyalarından ilçe bazlı 'Toplam Tarama'
+    (veya eşdeğer aktif işlem/tarama) sayılarını okur. Listede hiç adı geçmeyen
+    İstanbul ilçelerinin tarama sayısını otomatik olarak 0 kabul eder.
+    """
+    if not files:
+        return None
+
+    file_list = files if isinstance(files, (list, tuple)) else [files]
+    norm_to_canonical = {normalize_tr_text(d): d for d in ISTANBUL_39_ILCELER}
+    norm_to_canonical["eyup"] = "Eyüpsultan"
+
+    counts = {d: 0 for d in ISTANBUL_39_ILCELER}
+
+    for f in file_list:
+        xls = pd.ExcelFile(f)
+        sheet = next(
+            (s for s in xls.sheet_names if normalize_tr_text(s) in ("ilce_bazli_ozet", "ilce bazli ozet")),
+            xls.sheet_names[0],
+        )
+        df_raw = pd.read_excel(xls, sheet_name=sheet, header=None)
+
+        header_idx = 0
+        best_score = -1
+        for i, row in df_raw.head(15).iterrows():
+            cells = [normalize_tr_text(v) for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
+            if len(cells) < 2:
+                continue
+            score = 0
+            if any(c in ("ilce", "ilce adi") or "ilce" in c for c in cells):
+                score += 2
+            if any("toplam tarama" in c or "aktif" in c for c in cells):
+                score += 3
+            if any(k in c for c in cells for k in ("toplam kayit", "kurum sayisi", "iptal", "gecerli istem", "cekim", "tarama", "hpv", "test", "numune")):
+                score += 2
+            if score > best_score and score >= 4:
+                best_score = score
+                header_idx = i
+
+        df_hpv = pd.read_excel(xls, sheet_name=sheet, header=header_idx)
+        df_hpv.columns = [str(c).strip() for c in df_hpv.columns]
+
+        ilce_col = next((c for c in df_hpv.columns if "ilce" in normalize_tr_text(c)), None)
+        val_col = next(
+            (
+                c for c in df_hpv.columns
+                if "toplam tarama" in normalize_tr_text(c)
+                and "ort" not in normalize_tr_text(c)
+                and "oran" not in normalize_tr_text(c)
+            ),
+            None,
+        )
+        if val_col is None:
+            val_col = next(
+                (c for c in df_hpv.columns if "aktif" in normalize_tr_text(c) and "ort" not in normalize_tr_text(c)),
+                None,
+            )
+        if val_col is None:
+            val_col = next(
+                (
+                    c for c in df_hpv.columns
+                    if any(k in normalize_tr_text(c) for k in ("tarama", "islem", "gecerli", "sayi", "test", "hpv", "numune"))
+                    and not any(ex in normalize_tr_text(c) for ex in ("ort", "oran", "ilce", "kurum"))
+                ),
+                None,
+            )
+
+        if ilce_col is None or val_col is None:
+            raise ValueError(
+                f"'{f.name}' dosyasında 'İlçe' ve 'Toplam Tarama' sütunları bulunamadı."
+            )
+
+        for _, row in df_hpv.iterrows():
+            raw_ilce = normalize_tr_text(row[ilce_col])
+            if (
+                not raw_ilce
+                or raw_ilce in ("nan", "none")
+                or "toplam" in raw_ilce
+                or "belirtilmemis" in raw_ilce
+            ):
+                continue
+
+            canonical = norm_to_canonical.get(raw_ilce)
+            if canonical is None:
+                for k, v in norm_to_canonical.items():
+                    if k in raw_ilce:
+                        canonical = v
+                        break
+            if canonical:
+                counts[canonical] += safe_int(row[val_col])
+
+    return counts
+
+
+@st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
     ilce_mapping = ilce_mapping or {}
@@ -1306,6 +1402,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
     birinci_basamak_map=None,
+    birinci_basamak_hpv_map=None,
 ):
     """
     Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
@@ -1317,6 +1414,7 @@ def get_istanbul_yonetici_ozeti_pdf(
 
     aylar_str = _format_aylar_tek_tek(secilen_aylar)
     has_1bas = isinstance(birinci_basamak_map, dict)
+    has_1bas_hpv = isinstance(birinci_basamak_hpv_map, dict)
 
     df_ilceler = df[df['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
     if df_ilceler.empty:
@@ -1349,6 +1447,21 @@ def get_istanbul_yonetici_ozeti_pdf(
             ascending=[False, False, True],
         ).reset_index(drop=True)
         ilce_grup['1. Basamak Mamografi Sıra'] = ilce_grup.index + 1
+
+    if has_1bas_hpv:
+        ilce_grup['1. Basamak HPV'] = ilce_grup['İlçe'].map(
+            lambda d: safe_int(birinci_basamak_hpv_map.get(d, 0))
+        )
+        ilce_grup['1. Basamak HPV Oranı'] = (
+            (ilce_grup['1. Basamak HPV'] / ilce_grup['Serviks Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+        ilce_grup = ilce_grup.sort_values(
+            by=['1. Basamak HPV Oranı', '1. Basamak HPV', 'İlçe'],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+        ilce_grup['1. Basamak HPV Sıra'] = ilce_grup.index + 1
 
     ilce_grup['Ortalama Oran'] = (
         ilce_grup['Mamografi Oranı'] + ilce_grup['Serviks Oranı'] + ilce_grup['Kolorektal Oranı']
@@ -1431,6 +1544,25 @@ def get_istanbul_yonetici_ozeti_pdf(
         </div>
         """
 
+    birinci_bas_hpv_kart_html = ""
+    if has_1bas_hpv:
+        top_serv_ger = safe_int(df['Serviks Gereken'].sum())
+        top_1bas_hpv_yap = sum(safe_int(birinci_basamak_hpv_map.get(d, 0)) for d in ISTANBUL_39_ILCELER)
+        il_1bas_hpv_oran = (top_1bas_hpv_yap / top_serv_ger * 100) if top_serv_ger > 0 else 0.0
+        sirali_1bas_hpv = ilce_grup.sort_values(
+            by=['1. Basamak HPV Oranı', '1. Basamak HPV', 'İlçe'],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+        en_iyi_1bas_hpv = f"{sirali_1bas_hpv.iloc[0]['İlçe']} (%{sirali_1bas_hpv.iloc[0]['1. Basamak HPV Oranı']:.2f})" if not sirali_1bas_hpv.empty else "-"
+        top_1bas_hpv_fmt = f"{top_1bas_hpv_yap:,}".replace(",", ".")
+        birinci_bas_hpv_kart_html = f"""
+        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.5px; color: #1f4e78;">
+            <div><b>1. Basamak HPV Oranı: %{il_1bas_hpv_oran:.2f}</b></div>
+            <div>1. Basamak Tarama: <b>{top_1bas_hpv_fmt}</b></div>
+            <div style="font-size: 7.8px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas_hpv}</b></div>
+        </div>
+        """
+
     uc_tarama_gecen = ilce_grup[ilce_grup['Gecilen Baraj Sayisi'] == 3]['İlçe'].tolist()
     uc_tarama_str = ", ".join(uc_tarama_gecen) if uc_tarama_gecen else "Henüz 3 taramada birden %70 barajını geçen ilçe bulunmamaktadır."
 
@@ -1482,6 +1614,19 @@ def get_istanbul_yonetici_ozeti_pdf(
                     <img src="data:image/png;base64,{r_1bas_b64}" width="530" />
                 </div>
                 """
+        if tarama_turu == 'Serviks' and has_1bas_hpv:
+            r_1bas_hpv_b64 = create_istanbul_ilce_ranking_chart_base64(
+                ilce_grup,
+                '1. Basamak HPV',
+                baslik_etiket="İstanbul İl Geneli - 1. Basamak HPV Taraması İlçe Sıralaması ve Oranları (%)",
+                goster_hedef_cizgisi=False,
+            )
+            if r_1bas_hpv_b64:
+                ranking_charts_html += f"""
+                <div class="chart-box">
+                    <img src="data:image/png;base64,{r_1bas_hpv_b64}" width="530" />
+                </div>
+                """
 
     tablo_satirlari_html = ""
     for _, r in ilce_grup.iterrows():
@@ -1506,6 +1651,17 @@ def get_istanbul_yonetici_ozeti_pdf(
             <td style="font-size: 7.2px; color: #555;">{b1_sayi}</td>
             """
 
+        birinci_bas_hpv_hucreler = ""
+        if has_1bas_hpv:
+            b1_hpv_sayi = f"{safe_int(r['1. Basamak HPV']):,}".replace(",", ".")
+            b1_hpv_oran = float(r['1. Basamak HPV Oranı'])
+            b1_hpv_sira = safe_int(r['1. Basamak HPV Sıra'])
+            birinci_bas_hpv_hucreler = f"""
+            <td style="color: #1f4e78; font-weight: bold;">%{b1_hpv_oran:.2f}</td>
+            <td><b>{b1_hpv_sira}.</b></td>
+            <td style="font-size: 7.2px; color: #555;">{b1_hpv_sayi}</td>
+            """
+
         tablo_satirlari_html += f"""
         <tr>
             <td><b>{safe_int(r['Genel Sıra'])}.</b></td>
@@ -1517,6 +1673,7 @@ def get_istanbul_yonetici_ozeti_pdf(
             <td>{format_oran_exec(r['Serviks Oranı'])}</td>
             <td><b>{safe_int(r['Serviks Sıra'])}.</b></td>
             <td style="font-size: 7.2px; color: #555;">{s_yap} / {s_ger}</td>
+            {birinci_bas_hpv_hucreler}
             <td>{format_oran_exec(r['Kolorektal Oranı'])}</td>
             <td><b>{safe_int(r['Kolorektal Sıra'])}.</b></td>
             <td style="font-size: 7.2px; color: #555;">{k_yap} / {k_ger}</td>
@@ -1527,6 +1684,8 @@ def get_istanbul_yonetici_ozeti_pdf(
 
     birinci_bas_ust_baslik = '<th colspan="3">1. Basamak Mamografi</th>' if has_1bas else ""
     birinci_bas_alt_baslik = '<th>Oran</th><th>Sıra</th><th>Çekim</th>' if has_1bas else ""
+    birinci_bas_hpv_ust_baslik = '<th colspan="3">1. Basamak HPV</th>' if has_1bas_hpv else ""
+    birinci_bas_hpv_alt_baslik = '<th>Oran</th><th>Sıra</th><th>Tarama</th>' if has_1bas_hpv else ""
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1579,6 +1738,7 @@ def get_istanbul_yonetici_ozeti_pdf(
                     <div>Gereken: <b>{ozet_kartlar['Serviks']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Serviks']['top_yap']}</b></div>
                     <div>%70 Barajını Geçen: <b>{ozet_kartlar['Serviks']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
                     <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
+                    {birinci_bas_hpv_kart_html}
                 </td>
                 <td>
                     <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
@@ -1607,6 +1767,7 @@ def get_istanbul_yonetici_ozeti_pdf(
                 <th colspan="3">Mamografi</th>
                 {birinci_bas_ust_baslik}
                 <th colspan="3">Serviks</th>
+                {birinci_bas_hpv_ust_baslik}
                 <th colspan="3">Kolorektal</th>
                 <th rowspan="2">3 Tarama<br>Ort. (%)</th>
                 <th rowspan="2">%70 Geçilen<br>Tarama</th>
@@ -1619,6 +1780,7 @@ def get_istanbul_yonetici_ozeti_pdf(
                 <th>Oran</th>
                 <th>Sıra</th>
                 <th>Yapılan/Ger.</th>
+                {birinci_bas_hpv_alt_baslik}
                 <th>Oran</th>
                 <th>Sıra</th>
                 <th>Yapılan/Ger.</th>
@@ -1644,10 +1806,12 @@ def get_ilce_rapor_pdf(
     hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
     birinci_basamak_map=None,
+    birinci_basamak_hpv_map=None,
 ):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
     has_1bas = isinstance(birinci_basamak_map, dict)
+    has_1bas_hpv = isinstance(birinci_basamak_hpv_map, dict)
     
     aylar_str = _format_aylar_tek_tek(secilen_aylar)
     
@@ -1671,6 +1835,22 @@ def get_ilce_rapor_pdf(
         )
         ilce_grup['1. Basamak Mamografi Sıra'] = (
             ilce_grup['1. Basamak Mamografi Oranı']
+            .rank(ascending=False, method='min')
+            .fillna(0)
+            .astype(int)
+        )
+
+    if has_1bas_hpv:
+        ilce_grup['1. Basamak HPV'] = ilce_grup['İlçe'].map(
+            lambda d: safe_int(birinci_basamak_hpv_map.get(d, 0))
+        )
+        ilce_grup['1. Basamak HPV Oranı'] = (
+            (ilce_grup['1. Basamak HPV'] / ilce_grup['Serviks Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+        ilce_grup['1. Basamak HPV Sıra'] = (
+            ilce_grup['1. Basamak HPV Oranı']
             .rank(ascending=False, method='min')
             .fillna(0)
             .astype(int)
@@ -1721,6 +1901,20 @@ def get_ilce_rapor_pdf(
             <div style='font-size: 9.5px; color: #1f4e78;'><b>1. Basamak Tarama:</b> %{b1_oran:.2f}</div>
             <div style='font-size: 8.5px; color: #444; margin-top: 1px;'>1. Basamak Çekim: <b>{b1_sayi_str} / {m_ger_str}</b></div>
             <div style='font-size: 9px; color: #1f4e78; margin-top: 1px;'>1. Basamak İstanbul Sırası: <b>{b1_sira}.</b></div>
+        </div>
+        """
+
+    birinci_bas_hpv_alt_html = ""
+    if has_1bas_hpv:
+        b1_hpv_sayi = safe_int(ilce_ozet['1. Basamak HPV'])
+        b1_hpv_sayi_str = f"{b1_hpv_sayi:,}".replace(",", ".")
+        b1_hpv_oran = float(ilce_ozet['1. Basamak HPV Oranı'])
+        b1_hpv_sira = safe_int(ilce_ozet['1. Basamak HPV Sıra'])
+        birinci_bas_hpv_alt_html = f"""
+        <div style='border-top: 1px dashed #bdc3c7; margin-top: 6px; padding-top: 5px;'>
+            <div style='font-size: 9.5px; color: #1f4e78;'><b>1. Basamak HPV Tarama:</b> %{b1_hpv_oran:.2f}</div>
+            <div style='font-size: 8.5px; color: #444; margin-top: 1px;'>1. Basamak Tarama: <b>{b1_hpv_sayi_str} / {s_ger_str}</b></div>
+            <div style='font-size: 9px; color: #1f4e78; margin-top: 1px;'>1. Basamak İstanbul Sırası: <b>{b1_hpv_sira}.</b></div>
         </div>
         """
 
@@ -1785,6 +1979,7 @@ def get_ilce_rapor_pdf(
                     <div><b>Toplam Tarama:</b> {format_oran(ilce_ozet['Serviks Oranı'])}</div>
                     <div style='font-size: 8.5px; color: #444; margin-top: 2px;'>Yapılan / Gereken: <b>{s_yap_str} / {s_ger_str}</b></div>
                     <div style='font-size: 9px; color: #555; margin-top: 1px;'>İstanbul Sırası: <b>{safe_int(ilce_ozet['Serviks Sıra'])}.</b></div>
+                    {birinci_bas_hpv_alt_html}
                 </td>
                 <td>
                     <div><b>Toplam Tarama:</b> {format_oran(ilce_ozet['Kolorektal Oranı'])}</div>
@@ -1899,14 +2094,21 @@ def render_ilce_bazli_rapor_fragment(
     hazirlayan_birim_input,
     sunulacak_makam_input,
     birinci_basamak_map=None,
+    birinci_basamak_hpv_map=None,
 ):
     sirali_ay_isimleri = sort_month_labels(secilen_aylar)
     logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
-    b1_sig = (
+    b1_mamo_sig = (
         sum(birinci_basamak_map.values()) + len(birinci_basamak_map)
         if isinstance(birinci_basamak_map, dict)
         else -1
     )
+    b1_hpv_sig = (
+        sum(birinci_basamak_hpv_map.values()) + len(birinci_basamak_hpv_map)
+        if isinstance(birinci_basamak_hpv_map, dict)
+        else -1
+    )
+    b1_sig = f"{b1_mamo_sig}_{b1_hpv_sig}"
 
     def render_istanbul_yonetici_ozeti_bolumu(key_prefix="main"):
         st.subheader("🏛️ İstanbul İl Geneli Yönetici Özeti Raporu (PDF)")
@@ -1925,6 +2127,7 @@ def render_ilce_bazli_rapor_fragment(
                 hazirlayan_birim=hazirlayan_birim_input,
                 sunulacak_makam=sunulacak_makam_input,
                 birinci_basamak_map=birinci_basamak_map,
+                birinci_basamak_hpv_map=birinci_basamak_hpv_map,
             )
 
         st.download_button(
@@ -1952,7 +2155,7 @@ def render_ilce_bazli_rapor_fragment(
             "PDF raporlarını tek bir `.zip` arşiv dosyası olarak oluşturup indirebilirsiniz."
         )
 
-        zip_cache_key = f"toplu_zip_v9_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}_{b1_sig}"
+        zip_cache_key = f"toplu_zip_v10_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}_{b1_sig}"
 
         if st.button("📦 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)", key="toplu_zip_olustur_btn"):
             if not mevcut_ilceler:
@@ -1975,6 +2178,7 @@ def render_ilce_bazli_rapor_fragment(
                             hazirlayan_birim=hazirlayan_birim_input,
                             sunulacak_makam=sunulacak_makam_input,
                             birinci_basamak_map=birinci_basamak_map,
+                            birinci_basamak_hpv_map=birinci_basamak_hpv_map,
                         )
                         zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
                         progress_bar.progress(idx / toplam_ilce)
@@ -1993,10 +2197,17 @@ def render_ilce_bazli_rapor_fragment(
                 key="toplu_zip_indir_btn"
             )
     else:
+        ek_notlar = []
+        if isinstance(birinci_basamak_map, dict):
+            ek_notlar.append("1. Basamak Mamografi sayısı, oranı ve il sıralaması")
+        if isinstance(birinci_basamak_hpv_map, dict):
+            ek_notlar.append("1. Basamak HPV sayısı, oranı ve il sıralaması")
+        ek_not_str = f" ({'; '.join(ek_notlar)} dahil)" if ek_notlar else ""
+
         st.subheader(f"📑 {secilen_ilce} İlçesi Özel Değerlendirme Raporu")
         st.markdown(f"Bu rapor **{', '.join(sirali_ay_isimleri)}** dönemlerini kapsamaktadır.")
         st.markdown("Rapor İçeriği:")
-        st.markdown("- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı" + (" (1. Basamak Mamografi sayısı, oranı ve il sıralaması dahil)" if isinstance(birinci_basamak_map, dict) else ""))
+        st.markdown(f"- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı{ek_not_str}")
         st.markdown("- **2.** 3 tarama türü için ASM'lerin **ilçe içi sırasını** ve **oranlarını** gösteren 3 ayrı grafik")
         st.markdown("- **3.** İlçeye bağlı tüm Aile Sağlığı Merkezlerinin (ASM) ve altındaki AHB birimlerinin **gereken**, **yapılan** tarama sayıları ile **başarı oranları**")
         st.markdown("- **%50'nin altında kalan oranlar için kırmızı uyarı vurgusu** ⚠️")
@@ -2011,6 +2222,7 @@ def render_ilce_bazli_rapor_fragment(
                 hazirlayan_birim=hazirlayan_birim_input,
                 sunulacak_makam=sunulacak_makam_input,
                 birinci_basamak_map=birinci_basamak_map,
+                birinci_basamak_hpv_map=birinci_basamak_hpv_map,
             )
         
         st.download_button(
@@ -2456,6 +2668,22 @@ if yuklenen_1bas_mamo_dosyalar:
     except Exception as e:
         st.sidebar.error(f"1. Basamak Mamografi dosyası okunamadı: {e}")
 
+yuklenen_1bas_hpv_dosyalar = st.sidebar.file_uploader(
+    "1. Basamak HPV Tarama Excel Dosyasını Yükleyin",
+    type=["xlsx", "xls"],
+    accept_multiple_files=True,
+    key="birinci_basamak_hpv_uploader",
+)
+
+birinci_basamak_hpv_map = None
+if yuklenen_1bas_hpv_dosyalar:
+    try:
+        birinci_basamak_hpv_map = load_birinci_basamak_hpv(yuklenen_1bas_hpv_dosyalar)
+        toplam_1bas_hpv_aktif = sum(birinci_basamak_hpv_map.values())
+        st.sidebar.success(f"✅ 1. Basamak HPV Taraması yüklendi (Toplam Tarama: {toplam_1bas_hpv_aktif:,})")
+    except Exception as e:
+        st.sidebar.error(f"1. Basamak HPV Tarama dosyası okunamadı: {e}")
+
 asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
 ust_bilgi_b64 = get_ust_bilgi_base64()
 kantar_logo_b64 = get_kantar_logo_base64()
@@ -2573,6 +2801,17 @@ if yuklenen_dosyalar:
                         .fillna(0)
                     )
 
+                has_1bas_hpv = (tarama_turu == "Serviks" and isinstance(birinci_basamak_hpv_map, dict))
+                if has_1bas_hpv:
+                    ilce_grup['1. Basamak HPV'] = ilce_grup['İlçe'].map(
+                        lambda d: safe_int(birinci_basamak_hpv_map.get(d, 0))
+                    )
+                    ilce_grup['1. Basamak Oran (%)'] = (
+                        (ilce_grup['1. Basamak HPV'] / ilce_grup[gereken_kolon] * 100)
+                        .replace([float('inf'), float('-inf')], 0)
+                        .fillna(0)
+                    )
+
                 ilce_grup_sirali = ilce_grup.sort_values(by='Genel Oran (%)', ascending=False).reset_index(drop=True)
                 ilce_grup_sirali.index += 1
                 
@@ -2601,12 +2840,15 @@ if yuklenen_dosyalar:
 
                 ilce_grup_pdf = ilce_grup_sirali.copy()
                 ilce_grup_pdf['Genel Oran (%)'] = ilce_grup_pdf['Genel Oran (%)'].apply(lambda x: f"%{x:.2f}")
-                if has_1bas_mamo:
+                if has_1bas_mamo or has_1bas_hpv:
                     ilce_grup_pdf['1. Basamak Oran (%)'] = ilce_grup_pdf['1. Basamak Oran (%)'].apply(lambda x: f"%{x:.2f}")
 
                 ilce_fmt_dict = {'Genel Oran (%)': "{:.2f}%", gereken_kolon: "{:.0f}", yapilan_kolon: "{:.0f}"}
                 if has_1bas_mamo:
                     ilce_fmt_dict['1. Basamak Mamografi'] = "{:.0f}"
+                    ilce_fmt_dict['1. Basamak Oran (%)'] = "{:.2f}%"
+                if has_1bas_hpv:
+                    ilce_fmt_dict['1. Basamak HPV'] = "{:.0f}"
                     ilce_fmt_dict['1. Basamak Oran (%)'] = "{:.2f}%"
                 
                 styler_ilce = ilce_grup_sirali.style.format(ilce_fmt_dict)
@@ -2717,6 +2959,98 @@ if yuklenen_dosyalar:
                             key=f"mamografi_1bas_ilce_pdf_{secilen_ilce}",
                             ust_bilgi_b64=ust_bilgi_b64,
                         )
+
+                if has_1bas_hpv:
+                    st.markdown("---")
+                    st.subheader(f"🏥 1. Basamak HPV Taraması İlçe Başarı Sıralaması ({ilce_baslik})")
+
+                    tum_ilce_hpv = df.groupby('İlçe', as_index=False)[['Serviks Gereken', 'Serviks Yapılan']].sum()
+                    tum_ilce_hpv = tum_ilce_hpv[tum_ilce_hpv['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
+                    tum_ilce_hpv['1. Basamak HPV'] = tum_ilce_hpv['İlçe'].map(
+                        lambda d: safe_int(birinci_basamak_hpv_map.get(d, 0))
+                    )
+                    tum_ilce_hpv['1. Basamak Oran (%)'] = (
+                        (tum_ilce_hpv['1. Basamak HPV'] / tum_ilce_hpv['Serviks Gereken'] * 100)
+                        .replace([float('inf'), float('-inf')], 0)
+                        .fillna(0)
+                    )
+                    tum_ilce_hpv = tum_ilce_hpv.sort_values(
+                        by=['1. Basamak Oran (%)', '1. Basamak HPV', 'İlçe'],
+                        ascending=[False, False, True],
+                    ).reset_index(drop=True)
+                    tum_ilce_hpv['1. Basamak İstanbul Sırası'] = tum_ilce_hpv.index + 1
+
+                    if secilen_ilce != "Tüm İlçeler":
+                        gosterim_1bas_hpv = tum_ilce_hpv[tum_ilce_hpv['İlçe'] == secilen_ilce].copy().reset_index(drop=True)
+                    else:
+                        gosterim_1bas_hpv = tum_ilce_hpv.copy()
+                    gosterim_1bas_hpv.index += 1
+
+                    b1_hpv_top_ger = gosterim_1bas_hpv['Serviks Gereken'].sum()
+                    b1_hpv_top_yap = gosterim_1bas_hpv['1. Basamak HPV'].sum()
+                    b1_hpv_genel_oran = (b1_hpv_top_yap / b1_hpv_top_ger * 100) if b1_hpv_top_ger > 0 else 0.0
+
+                    bh1, bh2, bh3 = st.columns(3)
+                    bh1.metric("1. Basamak Toplam Tarama", f"{b1_hpv_top_yap:,.0f}")
+                    bh2.metric("1. Basamak Oran", f"%{b1_hpv_genel_oran:.2f}")
+                    if secilen_ilce != "Tüm İlçeler" and not gosterim_1bas_hpv.empty:
+                        bh3.metric("1. Basamak İstanbul Sırası", f"{safe_int(gosterim_1bas_hpv.iloc[0]['1. Basamak İstanbul Sırası'])}. İlçe")
+                    else:
+                        en_yuksek_hpv_satir = gosterim_1bas_hpv.iloc[0] if not gosterim_1bas_hpv.empty else None
+                        bh3.metric(
+                            "En Yüksek 1. Basamak İlçe",
+                            f"{en_yuksek_hpv_satir['İlçe']} (%{en_yuksek_hpv_satir['1. Basamak Oran (%)']:.2f})" if en_yuksek_hpv_satir is not None else "-"
+                        )
+
+                    if secilen_ilce == "Tüm İlçeler" and not gosterim_1bas_hpv.empty:
+                        max_y_1bas_hpv = max(35, float(gosterim_1bas_hpv['1. Basamak Oran (%)'].max()) * 1.18)
+                        fig_1bas_hpv_ilce = px.bar(
+                            gosterim_1bas_hpv,
+                            x='İlçe',
+                            y='1. Basamak Oran (%)',
+                            text='1. Basamak Oran (%)',
+                            title="İlçelere Göre 1. Basamak HPV Taraması Başarı Oranları (%)",
+                            color='1. Basamak Oran (%)',
+                            color_continuous_scale='Teal'
+                        )
+                        fig_1bas_hpv_ilce.update_traces(texttemplate='%{text:.2f}%', textposition='outside')
+                        fig_1bas_hpv_ilce.update_layout(xaxis_tickangle=-45, yaxis_range=[0, max_y_1bas_hpv])
+                        st.plotly_chart(fig_1bas_hpv_ilce, use_container_width=True)
+
+                    tablo_1bas_hpv_df = gosterim_1bas_hpv[[
+                        'İlçe', 'Serviks Gereken', '1. Basamak HPV', '1. Basamak Oran (%)', '1. Basamak İstanbul Sırası'
+                    ]].copy()
+                    tablo_1bas_hpv_df.index = gosterim_1bas_hpv.index
+
+                    styler_1bas_hpv = tablo_1bas_hpv_df.style.format({
+                        'Serviks Gereken': "{:.0f}",
+                        '1. Basamak HPV': "{:.0f}",
+                        '1. Basamak Oran (%)': "{:.2f}%",
+                        '1. Basamak İstanbul Sırası': "{:.0f}"
+                    })
+                    styler_1bas_hpv = style_gradient_safe(styler_1bas_hpv, '1. Basamak Oran (%)', cmap_type='Blues')
+                    st.dataframe(styler_1bas_hpv, use_container_width=True)
+
+                    tablo_1bas_hpv_pdf = tablo_1bas_hpv_df.copy()
+                    tablo_1bas_hpv_pdf['1. Basamak Oran (%)'] = tablo_1bas_hpv_pdf['1. Basamak Oran (%)'].apply(lambda x: f"%{x:.2f}")
+
+                    cbh1_ex, cbh1_pdf = st.columns(2)
+                    with cbh1_ex:
+                        st.download_button(
+                            "📥 Excel İndir (1. Basamak HPV İlçe)",
+                            data=get_excel(tablo_1bas_hpv_df),
+                            file_name="1_Basamak_HPV_Ilce_Siralama.xlsx",
+                            key="serviks_1bas_hpv_ilce_ex"
+                        )
+                    with cbh1_pdf:
+                        render_on_demand_pdf_button(
+                            df_pdf=tablo_1bas_hpv_pdf,
+                            title=f"{ilce_baslik} - 1. Basamak HPV Taraması İlçe Sıralaması",
+                            file_name="1_Basamak_HPV_Ilce_Siralama.pdf",
+                            button_label="📄 PDF İndir (1. Basamak HPV İlçe)",
+                            key=f"serviks_1bas_hpv_ilce_pdf_{secilen_ilce}",
+                            ust_bilgi_b64=ust_bilgi_b64,
+                        )
                 
                 st.markdown("---")
 
@@ -2807,6 +3141,7 @@ if yuklenen_dosyalar:
                     hazirlayan_birim_input=hazirlayan_birim_input,
                     sunulacak_makam_input=sunulacak_makam_input,
                     birinci_basamak_map=birinci_basamak_map,
+                    birinci_basamak_hpv_map=birinci_basamak_hpv_map,
                 )
                     
             with tab5:
