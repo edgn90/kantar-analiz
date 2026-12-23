@@ -1350,22 +1350,21 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu, baslik_
         return _create_ilce_asm_chart_pillow_base64(pillow_df, "İstanbul Geneli", tarama_turu)
 
     plot_df = sub_df.iloc[::-1]
-    fig_height = min(10.2, max(3.2, len(plot_df) * 0.245))
-    fig, ax = plt.subplots(figsize=(8.2, fig_height), dpi=150)
+    fig_height = min(9.2, max(3.2, len(plot_df) * 0.22))
+    fig, ax = plt.subplots(figsize=(6.4, fig_height), dpi=150)
 
     if goster_hedef_cizgisi:
         bar_colors = ['#2980b9' if val >= 70 else ('#f39c12' if val >= 50 else '#c0392b') for val in plot_df[oran_col]]
-        ax.axvline(70, color='#d63031', linestyle='--', linewidth=1.4, label='Bakanlık %70 Alt Sınır Hedefi')
-        x_upper = max(105, float(plot_df[oran_col].max()) + 14)
+        ax.axvline(70, color='#d63031', linestyle='--', linewidth=1.3, label='%70 Hedef')
+        x_upper = max(105, float(plot_df[oran_col].max()) + 16)
     else:
         bar_colors = ['#1f618d' for _ in plot_df[oran_col]]
-        x_upper = max(35, float(plot_df[oran_col].max()) * 1.18 + 5)
+        x_upper = max(35, float(plot_df[oran_col].max()) * 1.2 + 5)
 
     bars = ax.barh(plot_df['Sıralı Etiket'], plot_df[oran_col], color=bar_colors, height=0.66)
 
     ax.set_xlim(0, x_upper)
-    ax.set_xlabel('Başarı Oranı (%)', fontsize=8.5)
-    ax.set_title(grafik_baslik, fontsize=10, fontweight='bold', pad=8)
+    ax.set_title(grafik_baslik, fontsize=9.5, fontweight='bold', pad=6)
     ax.tick_params(axis='both', labelsize=7.6)
     ax.grid(axis='x', linestyle=':', alpha=0.5)
     ax.spines['top'].set_visible(False)
@@ -1375,16 +1374,16 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu, baslik_
         ax.text(
             val + 0.8,
             bar.get_y() + bar.get_height() / 2,
-            f"%{val:.2f}",
+            f"%{val:.1f}",
             va='center',
             ha='left',
-            fontsize=7.5,
+            fontsize=7.3,
             fontweight='bold',
             color='#2c3e50'
         )
 
     if goster_hedef_cizgisi:
-        ax.legend(loc='lower right', fontsize=8, frameon=True)
+        ax.legend(loc='lower right', fontsize=7.5, frameon=True)
     plt.tight_layout()
 
     buf = io.BytesIO()
@@ -1406,8 +1405,8 @@ def get_istanbul_yonetici_ozeti_pdf(
 ):
     """
     Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
-    geçen ilçe özetini, il sıralaması grafiklerini ve karşılaştırmalı ilçe sıralama tablosunu
-    içeren Yönetici Özeti PDF'i üretir.
+    geçen ilçe özetini, 2 sütunlu kompakt sıralama grafiklerini ve dikey A4 sayfasına tek
+    bakışta sığan hücre içi birleştirilmiş 8 sütunlu karşılaştırmalı ilçe tablosunu üretir.
     """
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
@@ -1483,7 +1482,7 @@ def get_istanbul_yonetici_ozeti_pdf(
             return f"<span style='color: #1e8449; font-weight: bold;'>%{oran:.2f}</span>"
         if oran < 50.0:
             return f"<span style='color: #c0392b; font-weight: bold;'>%{oran:.2f}</span>"
-        return f"<b>%{oran:.2f}</b>"
+        return f"<span style='color: #2c3e50; font-weight: bold;'>%{oran:.2f}</span>"
 
     ozet_kartlar = {}
     baraj_ozet_satirlar = ""
@@ -1537,10 +1536,9 @@ def get_istanbul_yonetici_ozeti_pdf(
         en_iyi_1bas = f"{sirali_1bas.iloc[0]['İlçe']} (%{sirali_1bas.iloc[0]['1. Basamak Mamografi Oranı']:.2f})" if not sirali_1bas.empty else "-"
         top_1bas_fmt = f"{top_1bas_yap:,}".replace(",", ".")
         birinci_bas_kart_html = f"""
-        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.5px; color: #1f4e78;">
-            <div><b>1. Basamak Mamografi Oranı: %{il_1bas_oran:.2f}</b></div>
-            <div>1. Basamak Çekim: <b>{top_1bas_fmt}</b></div>
-            <div style="font-size: 7.8px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas}</b></div>
+        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.3px; color: #1f4e78;">
+            <div><b>1. Basamak Mamografi: %{il_1bas_oran:.2f}</b> ({top_1bas_fmt} çekim)</div>
+            <div style="font-size: 7.7px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas}</b></div>
         </div>
         """
 
@@ -1556,10 +1554,9 @@ def get_istanbul_yonetici_ozeti_pdf(
         en_iyi_1bas_hpv = f"{sirali_1bas_hpv.iloc[0]['İlçe']} (%{sirali_1bas_hpv.iloc[0]['1. Basamak HPV Oranı']:.2f})" if not sirali_1bas_hpv.empty else "-"
         top_1bas_hpv_fmt = f"{top_1bas_hpv_yap:,}".replace(",", ".")
         birinci_bas_hpv_kart_html = f"""
-        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.5px; color: #1f4e78;">
-            <div><b>1. Basamak HPV Oranı: %{il_1bas_hpv_oran:.2f}</b></div>
-            <div>1. Basamak Tarama: <b>{top_1bas_hpv_fmt}</b></div>
-            <div style="font-size: 7.8px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas_hpv}</b></div>
+        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.3px; color: #1f4e78;">
+            <div><b>1. Basamak HPV: %{il_1bas_hpv_oran:.2f}</b> ({top_1bas_hpv_fmt} tarama)</div>
+            <div style="font-size: 7.7px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas_hpv}</b></div>
         </div>
         """
 
@@ -1567,11 +1564,11 @@ def get_istanbul_yonetici_ozeti_pdf(
     uc_tarama_str = ", ".join(uc_tarama_gecen) if uc_tarama_gecen else "Henüz 3 taramada birden %70 barajını geçen ilçe bulunmamaktadır."
 
     baraj_bolumu_html = f"""
-    <h2>2. %70 Hedef Barajı Özeti</h2>
-    <div class="legend-note">
+    <h2>2. %70 Bakanlık Hedef Barajı Özeti</h2>
+    <div class="callout-strip">
         <b>3 Taramada Birden %70 Barajını Geçen İlçeler ({len(uc_tarama_gecen)} İlçe):</b> {uc_tarama_str}
     </div>
-    <table>
+    <table class="clean-table">
         <tr>
             <th class="left-align" width="14%">Tarama Türü</th>
             <th width="13%">%70 Üstü İlçe</th>
@@ -1592,41 +1589,77 @@ def get_istanbul_yonetici_ozeti_pdf(
         sunulacak_makam=sunulacak_makam,
     )
 
-    ranking_charts_html = ""
-    for tarama_turu in ['Mamografi', 'Serviks', 'Kolorektal']:
-        r_b64 = create_istanbul_ilce_ranking_chart_base64(ilce_grup, tarama_turu)
-        if r_b64:
-            ranking_charts_html += f"""
-            <div class="chart-box">
-                <img src="data:image/png;base64,{r_b64}" width="530" />
-            </div>
-            """
-        if tarama_turu == 'Mamografi' and has_1bas:
-            r_1bas_b64 = create_istanbul_ilce_ranking_chart_base64(
-                ilce_grup,
-                '1. Basamak Mamografi',
-                baslik_etiket="İstanbul İl Geneli - 1. Basamak Mamografi İlçe Sıralaması ve Oranları (%)",
-                goster_hedef_cizgisi=False,
-            )
-            if r_1bas_b64:
-                ranking_charts_html += f"""
-                <div class="chart-box">
-                    <img src="data:image/png;base64,{r_1bas_b64}" width="530" />
-                </div>
-                """
-        if tarama_turu == 'Serviks' and has_1bas_hpv:
-            r_1bas_hpv_b64 = create_istanbul_ilce_ranking_chart_base64(
-                ilce_grup,
-                '1. Basamak HPV',
-                baslik_etiket="İstanbul İl Geneli - 1. Basamak HPV Taraması İlçe Sıralaması ve Oranları (%)",
-                goster_hedef_cizgisi=False,
-            )
-            if r_1bas_hpv_b64:
-                ranking_charts_html += f"""
-                <div class="chart-box">
-                    <img src="data:image/png;base64,{r_1bas_hpv_b64}" width="530" />
-                </div>
-                """
+    chart_items = []
+    mamo_b64 = create_istanbul_ilce_ranking_chart_base64(
+        ilce_grup, 'Mamografi', baslik_etiket="Mamografi İlçe Sıralaması (%)"
+    )
+    if mamo_b64:
+        chart_items.append(mamo_b64)
+    if has_1bas:
+        b1_mamo_b64 = create_istanbul_ilce_ranking_chart_base64(
+            ilce_grup,
+            '1. Basamak Mamografi',
+            baslik_etiket="1. Basamak Mamografi İlçe Sıralaması (%)",
+            goster_hedef_cizgisi=False,
+        )
+        if b1_mamo_b64:
+            chart_items.append(b1_mamo_b64)
+
+    serv_b64 = create_istanbul_ilce_ranking_chart_base64(
+        ilce_grup, 'Serviks', baslik_etiket="Serviks İlçe Sıralaması (%)"
+    )
+    if serv_b64:
+        chart_items.append(serv_b64)
+    if has_1bas_hpv:
+        b1_hpv_b64 = create_istanbul_ilce_ranking_chart_base64(
+            ilce_grup,
+            '1. Basamak HPV',
+            baslik_etiket="1. Basamak HPV İlçe Sıralaması (%)",
+            goster_hedef_cizgisi=False,
+        )
+        if b1_hpv_b64:
+            chart_items.append(b1_hpv_b64)
+
+    kolo_b64 = create_istanbul_ilce_ranking_chart_base64(
+        ilce_grup, 'Kolorektal', baslik_etiket="Kolorektal İlçe Sıralaması (%)"
+    )
+    if kolo_b64:
+        chart_items.append(kolo_b64)
+
+    chart_grid_rows = ""
+    for i in range(0, len(chart_items), 2):
+        left_img = f"<img src='data:image/png;base64,{chart_items[i]}' width='262' />"
+        right_img = (
+            f"<img src='data:image/png;base64,{chart_items[i + 1]}' width='262' />"
+            if i + 1 < len(chart_items) else ""
+        )
+        chart_grid_rows += f"""
+        <tr>
+            <td width="50%" style="border: none; text-align: center; vertical-align: top; padding: 3px;">{left_img}</td>
+            <td width="50%" style="border: none; text-align: center; vertical-align: top; padding: 3px;">{right_img}</td>
+        </tr>
+        """
+
+    # Sütun genişlikleri (1. Basamak dosyalarının yüklenme durumuna göre toplam %100 olacak şekilde)
+    if has_1bas and has_1bas_hpv:
+        w_sira, w_ilce, w_mamo, w_b1m, w_serv, w_b1h, w_kolo, w_ort = (
+            "5%", "14%", "14.5%", "12.5%", "14.5%", "12.5%", "14.5%", "12%"
+        )
+    elif has_1bas:
+        w_sira, w_ilce, w_mamo, w_b1m, w_serv, w_b1h, w_kolo, w_ort = (
+            "6%", "16%", "16.5%", "14%", "16.5%", "0%", "16.5%", "14.5%"
+        )
+    elif has_1bas_hpv:
+        w_sira, w_ilce, w_mamo, w_b1m, w_serv, w_b1h, w_kolo, w_ort = (
+            "6%", "16%", "16.5%", "0%", "16.5%", "14%", "16.5%", "14.5%"
+        )
+    else:
+        w_sira, w_ilce, w_mamo, w_b1m, w_serv, w_b1h, w_kolo, w_ort = (
+            "6%", "18%", "19%", "0%", "19%", "0%", "19%", "19%"
+        )
+
+    def _compact_rate_cell(oran, sira, sub_text):
+        return f"{format_oran_exec(oran)} <span class='rank-tag'>({safe_int(sira)}.)</span><br><span class='sub-val'>{sub_text}</span>"
 
     tablo_satirlari_html = ""
     for _, r in ilce_grup.iterrows():
@@ -1638,54 +1671,49 @@ def get_istanbul_yonetici_ozeti_pdf(
         k_yap = f"{safe_int(r['Kolorektal Yapılan']):,}".replace(",", ".")
 
         gecilen_sayi = safe_int(r['Gecilen Baraj Sayisi'])
-        baraj_rozet_renk = "#1e8449" if gecilen_sayi == 3 else ("#d68910" if gecilen_sayi >= 1 else "#c0392b")
+        baraj_rozet_renk = "#1e8449" if gecilen_sayi == 3 else ("#b9770e" if gecilen_sayi >= 1 else "#c0392b")
 
-        birinci_bas_hucreler = ""
+        b1_mamo_td = ""
         if has_1bas:
             b1_sayi = f"{safe_int(r['1. Basamak Mamografi']):,}".replace(",", ".")
             b1_oran = float(r['1. Basamak Mamografi Oranı'])
             b1_sira = safe_int(r['1. Basamak Mamografi Sıra'])
-            birinci_bas_hucreler = f"""
-            <td style="color: #1f4e78; font-weight: bold;">%{b1_oran:.2f}</td>
-            <td><b>{b1_sira}.</b></td>
-            <td style="font-size: 7.2px; color: #555;">{b1_sayi}</td>
-            """
+            b1_mamo_td = (
+                f"<td><span style='color: #1f4e78; font-weight: bold;'>%{b1_oran:.2f}</span> "
+                f"<span class='rank-tag'>({b1_sira}.)</span><br><span class='sub-val'>{b1_sayi} çekim</span></td>"
+            )
 
-        birinci_bas_hpv_hucreler = ""
+        b1_hpv_td = ""
         if has_1bas_hpv:
             b1_hpv_sayi = f"{safe_int(r['1. Basamak HPV']):,}".replace(",", ".")
             b1_hpv_oran = float(r['1. Basamak HPV Oranı'])
             b1_hpv_sira = safe_int(r['1. Basamak HPV Sıra'])
-            birinci_bas_hpv_hucreler = f"""
-            <td style="color: #1f4e78; font-weight: bold;">%{b1_hpv_oran:.2f}</td>
-            <td><b>{b1_hpv_sira}.</b></td>
-            <td style="font-size: 7.2px; color: #555;">{b1_hpv_sayi}</td>
-            """
+            b1_hpv_td = (
+                f"<td><span style='color: #1f4e78; font-weight: bold;'>%{b1_hpv_oran:.2f}</span> "
+                f"<span class='rank-tag'>({b1_hpv_sira}.)</span><br><span class='sub-val'>{b1_hpv_sayi} tarama</span></td>"
+            )
 
         tablo_satirlari_html += f"""
         <tr>
-            <td><b>{safe_int(r['Genel Sıra'])}.</b></td>
+            <td style="font-weight: bold; color: #2c3e50;">{safe_int(r['Genel Sıra'])}.</td>
             <td class="left-align"><b>{r['İlçe']}</b></td>
-            <td>{format_oran_exec(r['Mamografi Oranı'])}</td>
-            <td><b>{safe_int(r['Mamografi Sıra'])}.</b></td>
-            <td style="font-size: 7.2px; color: #555;">{m_yap} / {m_ger}</td>
-            {birinci_bas_hucreler}
-            <td>{format_oran_exec(r['Serviks Oranı'])}</td>
-            <td><b>{safe_int(r['Serviks Sıra'])}.</b></td>
-            <td style="font-size: 7.2px; color: #555;">{s_yap} / {s_ger}</td>
-            {birinci_bas_hpv_hucreler}
-            <td>{format_oran_exec(r['Kolorektal Oranı'])}</td>
-            <td><b>{safe_int(r['Kolorektal Sıra'])}.</b></td>
-            <td style="font-size: 7.2px; color: #555;">{k_yap} / {k_ger}</td>
-            <td>{format_oran_exec(r['Ortalama Oran'])}</td>
-            <td style="color: {baraj_rozet_renk}; font-weight: bold;">{gecilen_sayi} / 3</td>
+            <td>{_compact_rate_cell(r['Mamografi Oranı'], r['Mamografi Sıra'], f"{m_yap} / {m_ger}")}</td>
+            {b1_mamo_td}
+            <td>{_compact_rate_cell(r['Serviks Oranı'], r['Serviks Sıra'], f"{s_yap} / {s_ger}")}</td>
+            {b1_hpv_td}
+            <td>{_compact_rate_cell(r['Kolorektal Oranı'], r['Kolorektal Sıra'], f"{k_yap} / {k_ger}")}</td>
+            <td>{format_oran_exec(r['Ortalama Oran'])}<br><span style="color: {baraj_rozet_renk}; font-size: 6.4px; font-weight: bold;">{gecilen_sayi}/3 hedef</span></td>
         </tr>
         """
 
-    birinci_bas_ust_baslik = '<th colspan="3">1. Basamak Mamografi</th>' if has_1bas else ""
-    birinci_bas_alt_baslik = '<th>Oran</th><th>Sıra</th><th>Çekim</th>' if has_1bas else ""
-    birinci_bas_hpv_ust_baslik = '<th colspan="3">1. Basamak HPV</th>' if has_1bas_hpv else ""
-    birinci_bas_hpv_alt_baslik = '<th>Oran</th><th>Sıra</th><th>Tarama</th>' if has_1bas_hpv else ""
+    b1_mamo_th = (
+        f'<th width="{w_b1m}">1. Bas. Mamo<br><span class="th-sub">Oran (Sıra) / Çekim</span></th>'
+        if has_1bas else ""
+    )
+    b1_hpv_th = (
+        f'<th width="{w_b1h}">1. Bas. HPV<br><span class="th-sub">Oran (Sıra) / Tarama</span></th>'
+        if has_1bas_hpv else ""
+    )
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1694,25 +1722,33 @@ def get_istanbul_yonetici_ozeti_pdf(
     <meta charset="UTF-8">
     <style>
         {font_face_css}
-        @page {{ size: A4; margin: 0.9cm; }}
-        body {{ font-family: {font_family}; font-size: 9.5px; color: #333; }}
+        @page {{ size: A4; margin: 0.8cm; }}
+        body {{ font-family: {font_family}; font-size: 9px; color: #2c3e50; }}
         .antet-banner-box {{ text-align: center; margin-bottom: 6px; }}
         .bilgi-notu-kunye {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
-        .bilgi-notu-kunye td {{ border: 1px solid #d5d8dc; padding: 4px 7px; font-size: 8.5px; font-family: {font_family}; }}
+        .bilgi-notu-kunye td {{ border: 1px solid #d5d8dc; padding: 3.5px 7px; font-size: 8.3px; font-family: {font_family}; }}
         .bilgi-notu-kunye .kunye-etiket {{ font-weight: bold; text-align: left; background-color: #f8f9fa; color: #2c3e50; }}
         .bilgi-notu-kunye .kunye-deger {{ text-align: left; color: #222; }}
         .top-header-table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
-        h1 {{ text-align: center; color: #2c3e50; font-size: 16px; margin-bottom: 4px; font-family: {font_family}; }}
-        .header-info {{ text-align: center; font-size: 10.5px; margin-bottom: 14px; color: #7f8c8d; font-family: {font_family}; }}
-        h2 {{ color: #2c3e50; font-size: 12.5px; border-bottom: 1.5px solid #34495e; padding-bottom: 3px; margin-top: 14px; margin-bottom: 8px; font-family: {font_family}; }}
-        table {{ border-collapse: collapse; width: 100%; margin-bottom: 8px; }}
-        th, td {{ border: 1px solid #bdc3c7; padding: 3.5px 3px; font-size: 7.6px; font-family: {font_family}; text-align: center; }}
-        th {{ background-color: #ecf0f1; font-weight: bold; }}
-        .left-align {{ text-align: left; padding-left: 5px; }}
-        .summary-table th {{ background-color: #2c3e50; color: white; font-size: 10.5px; padding: 6px; }}
-        .summary-table td {{ font-size: 9.5px; padding: 7px; line-height: 1.45; background-color: #f9fbfc; vertical-align: top; }}
-        .chart-box {{ text-align: center; margin-top: 6px; margin-bottom: 10px; }}
-        .legend-note {{ font-size: 8px; color: #555; margin-bottom: 6px; }}
+        h1 {{ text-align: center; color: #1b2631; font-size: 15.5px; margin-bottom: 4px; font-family: {font_family}; }}
+        .header-info {{ text-align: center; font-size: 10px; margin-bottom: 10px; color: #7f8c8d; font-family: {font_family}; }}
+        h2 {{ color: #1b2631; font-size: 11.5px; border-bottom: 1.5px solid #2c3e50; padding-bottom: 3px; margin-top: 11px; margin-bottom: 6px; font-family: {font_family}; }}
+        table.clean-table {{ border-collapse: collapse; width: 100%; margin-bottom: 8px; }}
+        table.clean-table th, table.clean-table td {{ border: 1px solid #dfe6e9; padding: 4px 5px; font-size: 7.8px; font-family: {font_family}; text-align: center; }}
+        table.clean-table th {{ background-color: #ecf0f1; font-weight: bold; color: #2c3e50; }}
+        .left-align {{ text-align: left !important; padding-left: 4px !important; }}
+        .summary-table {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
+        .summary-table th {{ background-color: #2c3e50; color: white; font-size: 10px; padding: 5px; border: 1px solid #2c3e50; font-family: {font_family}; }}
+        .summary-table td {{ font-size: 9px; padding: 6px 7px; line-height: 1.42; background-color: #f9fbfc; vertical-align: top; border: 1px solid #dfe6e9; font-family: {font_family}; }}
+        .callout-strip {{ background-color: #f4f6f7; border-left: 3px solid #2c3e50; padding: 5px 8px; font-size: 8px; margin-bottom: 6px; line-height: 1.38; }}
+        .legend-note {{ font-size: 7.5px; color: #555; margin-bottom: 4px; }}
+        table.comp-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; }}
+        table.comp-table th {{ background-color: #2c3e50; color: #ffffff; font-size: 7.3px; padding: 3.5px 2px; border: 1px solid #2c3e50; text-align: center; font-family: {font_family}; }}
+        table.comp-table td {{ border: 1px solid #dfe6e9; padding: 1.6px 2px; font-size: 7.2px; text-align: center; line-height: 1.15; font-family: {font_family}; }}
+        table.comp-table tr:nth-child(even) td {{ background-color: #f8f9fa; }}
+        .th-sub {{ font-size: 5.9px; font-weight: normal; color: #d5dbdb; }}
+        .rank-tag {{ font-size: 6.4px; color: #555; }}
+        .sub-val {{ font-size: 6.1px; color: #636e72; }}
     </style>
     </head>
     <body>
@@ -1727,63 +1763,52 @@ def get_istanbul_yonetici_ozeti_pdf(
             </tr>
             <tr>
                 <td>
-                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Mamografi']['il_oran_html']}</div>
+                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Mamografi']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Mamografi']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Mamografi']['top_yap']}</b></div>
                     <div>%70 Barajını Geçen: <b>{ozet_kartlar['Mamografi']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
+                    <div style="margin-top: 3px; font-size: 7.8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
                     {birinci_bas_kart_html}
                 </td>
                 <td>
-                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
+                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Serviks']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Serviks']['top_yap']}</b></div>
                     <div>%70 Barajını Geçen: <b>{ozet_kartlar['Serviks']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
+                    <div style="margin-top: 3px; font-size: 7.8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Serviks']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Serviks']['en_dusuk']}</b></div>
                     {birinci_bas_hpv_kart_html}
                 </td>
                 <td>
-                    <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
+                    <div style="font-size: 12px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Kolorektal']['il_oran_html']}</div>
                     <div>Gereken: <b>{ozet_kartlar['Kolorektal']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Kolorektal']['top_yap']}</b></div>
                     <div>%70 Barajını Geçen: <b>{ozet_kartlar['Kolorektal']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
-                    <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Kolorektal']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Kolorektal']['en_dusuk']}</b></div>
+                    <div style="margin-top: 3px; font-size: 7.8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Kolorektal']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Kolorektal']['en_dusuk']}</b></div>
                 </td>
             </tr>
         </table>
 
         {baraj_bolumu_html}
 
-        <h2>3. Tarama Türlerine Göre Tüm İlçelerin İl Sıralaması Grafikleri</h2>
-        {ranking_charts_html}
+        <h2>3. Tarama Türlerine Göre İlçe Sıralaması Grafikleri</h2>
+        <table style="width: 100%; border-collapse: collapse;">
+            {chart_grid_rows}
+        </table>
 
-        <h2>4. Tüm İlçelerin Karşılaştırmalı Başarı Oranları ve İl Sıralamaları</h2>
+        <pdf:nextpage />
+        <h2 style="margin-top: 0;">4. Tüm İlçelerin Karşılaştırmalı Başarı Oranları ve İl Sıralamaları</h2>
         <div class="legend-note">
-            <b>Renk Göstergesi:</b> <span style="color: #1e8449; font-weight: bold;">Yeşil (%70 ve üzeri - Bakanlık Hedefi Üstü)</span> |
-            <b>Siyah (%50 - %69,99)</b> |
+            <b>Renk Göstergesi:</b> <span style="color: #1e8449; font-weight: bold;">Yeşil (%70 ve üzeri - Hedef Üstü)</span> |
+            <b>Koyu Gri (%50 - %69,99)</b> |
             <span style="color: #c0392b; font-weight: bold;">Kırmızı (%50 altı - Kritik Uyarı)</span>
         </div>
-        <table>
+        <table class="comp-table">
             <tr>
-                <th rowspan="2">Genel<br>Sıra</th>
-                <th rowspan="2" class="left-align">İlçe</th>
-                <th colspan="3">Mamografi</th>
-                {birinci_bas_ust_baslik}
-                <th colspan="3">Serviks</th>
-                {birinci_bas_hpv_ust_baslik}
-                <th colspan="3">Kolorektal</th>
-                <th rowspan="2">3 Tarama<br>Ort. (%)</th>
-                <th rowspan="2">%70 Geçilen<br>Tarama</th>
-            </tr>
-            <tr>
-                <th>Oran</th>
-                <th>Sıra</th>
-                <th>Yapılan/Ger.</th>
-                {birinci_bas_alt_baslik}
-                <th>Oran</th>
-                <th>Sıra</th>
-                <th>Yapılan/Ger.</th>
-                {birinci_bas_hpv_alt_baslik}
-                <th>Oran</th>
-                <th>Sıra</th>
-                <th>Yapılan/Ger.</th>
+                <th width="{w_sira}">Sıra</th>
+                <th width="{w_ilce}" class="left-align">İlçe</th>
+                <th width="{w_mamo}">Mamografi<br><span class="th-sub">Oran (Sıra) / Yapılan</span></th>
+                {b1_mamo_th}
+                <th width="{w_serv}">Serviks<br><span class="th-sub">Oran (Sıra) / Yapılan</span></th>
+                {b1_hpv_th}
+                <th width="{w_kolo}">Kolorektal<br><span class="th-sub">Oran (Sıra) / Yapılan</span></th>
+                <th width="{w_ort}">Ort. / Hedef<br><span class="th-sub">3 Tarama / %70</span></th>
             </tr>
             {tablo_satirlari_html}
         </table>
