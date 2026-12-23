@@ -2225,13 +2225,10 @@ st.title("📊 KAN-TAR Analiz Sistemi")
 
 st.sidebar.header("1. Veri Yükleme")
 yuklenen_dosyalar = st.sidebar.file_uploader("KAN-TAR Excel Dosyalarını Yükleyin", type=["xlsx", "xls"], accept_multiple_files=True)
-yuklenen_eslestirme = st.sidebar.file_uploader("Güncel ASM-AHB Eşleştirme Listesi (ilce_asm_ahb.xlsx - Opsiyonel)", type=["xlsx", "xls"])
-yuklenen_ust_bilgi = st.sidebar.file_uploader("Üst Antet Görseli (ust_bilgi.png - Opsiyonel)", type=["png", "jpg", "jpeg"])
-yuklenen_logo = st.sidebar.file_uploader("İlçe Raporu Logosu (Opsiyonel)", type=["png", "jpg", "jpeg"])
 
-asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping(yuklenen_eslestirme)
-ust_bilgi_b64 = get_ust_bilgi_base64(yuklenen_ust_bilgi)
-kantar_logo_b64 = get_kantar_logo_base64(yuklenen_logo)
+asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
+ust_bilgi_b64 = get_ust_bilgi_base64()
+kantar_logo_b64 = get_kantar_logo_base64()
 
 with st.sidebar.expander("📝 Bilgi Notu Künye Bilgileri"):
     hazirlayan_birim_input = st.text_input("Hazırlayan Birim", value="Kanser Tarama ve Önleme Programları Birimi")
