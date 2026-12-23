@@ -742,6 +742,85 @@ def get_active_asm_mapping(uploaded_mapping=None):
 
 
 @st.cache_data(show_spinner=False)
+def load_birinci_basamak_mamografi(files):
+    """
+    1. Basamak Mamografi ilçe özeti Excel dosyalarından ilçe bazlı 'Aktif İşlem'
+    sayılarını okur. Listede hiç adı geçmeyen İstanbul ilçelerinin çekim sayısını
+    otomatik olarak 0 kabul eder.
+    """
+    if not files:
+        return None
+
+    file_list = files if isinstance(files, (list, tuple)) else [files]
+    norm_to_canonical = {normalize_tr_text(d): d for d in ISTANBUL_39_ILCELER}
+    norm_to_canonical["eyup"] = "Eyüpsultan"
+
+    counts = {d: 0 for d in ISTANBUL_39_ILCELER}
+
+    for f in file_list:
+        xls = pd.ExcelFile(f)
+        sheet = 'Ilce_Bazli_Ozet' if 'Ilce_Bazli_Ozet' in xls.sheet_names else xls.sheet_names[0]
+        df_raw = pd.read_excel(xls, sheet_name=sheet, header=None)
+
+        header_idx = 0
+        best_score = -1
+        for i, row in df_raw.head(15).iterrows():
+            cells = [normalize_tr_text(v) for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
+            if len(cells) < 2:
+                continue
+            score = 0
+            if any(c in ("ilce", "ilce adi") or "ilce" in c for c in cells):
+                score += 2
+            if any("aktif" in c for c in cells):
+                score += 3
+            if any(k in c for c in cells for k in ("toplam kayit", "kurum sayisi", "iptal", "gecerli istem", "cekim")):
+                score += 2
+            if score > best_score and score >= 4:
+                best_score = score
+                header_idx = i
+
+        df_mamo = pd.read_excel(xls, sheet_name=sheet, header=header_idx)
+        df_mamo.columns = [str(c).strip() for c in df_mamo.columns]
+
+        ilce_col = next((c for c in df_mamo.columns if "ilce" in normalize_tr_text(c)), None)
+        aktif_col = next(
+            (c for c in df_mamo.columns if "aktif" in normalize_tr_text(c) and "ort" not in normalize_tr_text(c)),
+            None,
+        )
+        if aktif_col is None:
+            aktif_col = next(
+                (c for c in df_mamo.columns if any(k in normalize_tr_text(c) for k in ("islem", "gecerli", "sayi", "cekim"))),
+                None,
+            )
+
+        if ilce_col is None or aktif_col is None:
+            raise ValueError(
+                f"'{f.name}' dosyasında 'İlçe' ve 'Aktif İşlem' sütunları bulunamadı."
+            )
+
+        for _, row in df_mamo.iterrows():
+            raw_ilce = normalize_tr_text(row[ilce_col])
+            if (
+                not raw_ilce
+                or raw_ilce in ("nan", "none")
+                or "toplam" in raw_ilce
+                or "belirtilmemis" in raw_ilce
+            ):
+                continue
+
+            canonical = norm_to_canonical.get(raw_ilce)
+            if canonical is None:
+                for k, v in norm_to_canonical.items():
+                    if k in raw_ilce:
+                        canonical = v
+                        break
+            if canonical:
+                counts[canonical] += safe_int(row[aktif_col])
+
+    return counts
+
+
+@st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
     ilce_mapping = ilce_mapping or {}
@@ -1152,7 +1231,7 @@ def create_ilce_asm_chart_base64(ilce_detay, secilen_ilce, tarama_turu):
 
 
 @st.cache_data(show_spinner=False)
-def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
+def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu, baslik_etiket=None, goster_hedef_cizgisi=True):
     """
     Tüm İstanbul ilçelerinin ilgili tarama türündeki il sıralamasını ve oranlarını
     yatay çubuk grafik olarak üretir.
@@ -1162,6 +1241,7 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
 
     oran_col = f"{tarama_turu} Oranı"
     sira_col = f"{tarama_turu} Sıra"
+    grafik_baslik = baslik_etiket or f"İstanbul İl Geneli - {tarama_turu} Taraması İlçe Sıralaması ve Oranları"
 
     sub_df = ilce_ozet_df.sort_values(by=[oran_col, 'İlçe'], ascending=[False, True]).reset_index(drop=True)
     sub_df['Sıralı Etiket'] = sub_df.apply(lambda r: f"{safe_int(r[sira_col])}. {r['İlçe']}", axis=1)
@@ -1177,13 +1257,19 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
     fig_height = min(10.2, max(3.2, len(plot_df) * 0.245))
     fig, ax = plt.subplots(figsize=(8.2, fig_height), dpi=150)
 
-    bar_colors = ['#2980b9' if val >= 70 else ('#f39c12' if val >= 50 else '#c0392b') for val in plot_df[oran_col]]
+    if goster_hedef_cizgisi:
+        bar_colors = ['#2980b9' if val >= 70 else ('#f39c12' if val >= 50 else '#c0392b') for val in plot_df[oran_col]]
+        ax.axvline(70, color='#d63031', linestyle='--', linewidth=1.4, label='Bakanlık %70 Alt Sınır Hedefi')
+        x_upper = max(105, float(plot_df[oran_col].max()) + 14)
+    else:
+        bar_colors = ['#1f618d' for _ in plot_df[oran_col]]
+        x_upper = max(35, float(plot_df[oran_col].max()) * 1.18 + 5)
+
     bars = ax.barh(plot_df['Sıralı Etiket'], plot_df[oran_col], color=bar_colors, height=0.66)
 
-    ax.axvline(70, color='#d63031', linestyle='--', linewidth=1.4, label='Bakanlık %70 Alt Sınır Hedefi')
-    ax.set_xlim(0, max(105, float(plot_df[oran_col].max()) + 14))
+    ax.set_xlim(0, x_upper)
     ax.set_xlabel('Başarı Oranı (%)', fontsize=8.5)
-    ax.set_title(f"İstanbul İl Geneli - {tarama_turu} Taraması İlçe Sıralaması ve Oranları", fontsize=10, fontweight='bold', pad=8)
+    ax.set_title(grafik_baslik, fontsize=10, fontweight='bold', pad=8)
     ax.tick_params(axis='both', labelsize=7.6)
     ax.grid(axis='x', linestyle=':', alpha=0.5)
     ax.spines['top'].set_visible(False)
@@ -1191,7 +1277,7 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
 
     for bar, val in zip(bars, plot_df[oran_col]):
         ax.text(
-            val + 1.1,
+            val + 0.8,
             bar.get_y() + bar.get_height() / 2,
             f"%{val:.2f}",
             va='center',
@@ -1201,7 +1287,8 @@ def create_istanbul_ilce_ranking_chart_base64(ilce_ozet_df, tarama_turu):
             color='#2c3e50'
         )
 
-    ax.legend(loc='lower right', fontsize=8, frameon=True)
+    if goster_hedef_cizgisi:
+        ax.legend(loc='lower right', fontsize=8, frameon=True)
     plt.tight_layout()
 
     buf = io.BytesIO()
@@ -1218,6 +1305,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     ust_bilgi_b64=None,
     hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+    birinci_basamak_map=None,
 ):
     """
     Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
@@ -1228,6 +1316,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
 
     aylar_str = _format_aylar_tek_tek(secilen_aylar)
+    has_1bas = isinstance(birinci_basamak_map, dict)
 
     df_ilceler = df[df['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
     if df_ilceler.empty:
@@ -1245,6 +1334,21 @@ def get_istanbul_yonetici_ozeti_pdf(
         )
         ilce_grup = ilce_grup.sort_values(by=[f'{t} Oranı', 'İlçe'], ascending=[False, True]).reset_index(drop=True)
         ilce_grup[f'{t} Sıra'] = ilce_grup.index + 1
+
+    if has_1bas:
+        ilce_grup['1. Basamak Mamografi'] = ilce_grup['İlçe'].map(
+            lambda d: safe_int(birinci_basamak_map.get(d, 0))
+        )
+        ilce_grup['1. Basamak Mamografi Oranı'] = (
+            (ilce_grup['1. Basamak Mamografi'] / ilce_grup['Mamografi Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+        ilce_grup = ilce_grup.sort_values(
+            by=['1. Basamak Mamografi Oranı', '1. Basamak Mamografi', 'İlçe'],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+        ilce_grup['1. Basamak Mamografi Sıra'] = ilce_grup.index + 1
 
     ilce_grup['Ortalama Oran'] = (
         ilce_grup['Mamografi Oranı'] + ilce_grup['Serviks Oranı'] + ilce_grup['Kolorektal Oranı']
@@ -1308,6 +1412,25 @@ def get_istanbul_yonetici_ozeti_pdf(
         </tr>
         """
 
+    birinci_bas_kart_html = ""
+    if has_1bas:
+        top_mamo_ger = safe_int(df['Mamografi Gereken'].sum())
+        top_1bas_yap = sum(safe_int(birinci_basamak_map.get(d, 0)) for d in ISTANBUL_39_ILCELER)
+        il_1bas_oran = (top_1bas_yap / top_mamo_ger * 100) if top_mamo_ger > 0 else 0.0
+        sirali_1bas = ilce_grup.sort_values(
+            by=['1. Basamak Mamografi Oranı', '1. Basamak Mamografi', 'İlçe'],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+        en_iyi_1bas = f"{sirali_1bas.iloc[0]['İlçe']} (%{sirali_1bas.iloc[0]['1. Basamak Mamografi Oranı']:.2f})" if not sirali_1bas.empty else "-"
+        top_1bas_fmt = f"{top_1bas_yap:,}".replace(",", ".")
+        birinci_bas_kart_html = f"""
+        <div style="border-top: 1px dashed #bdc3c7; margin-top: 5px; padding-top: 5px; font-size: 8.5px; color: #1f4e78;">
+            <div><b>1. Basamak Mamografi Oranı: %{il_1bas_oran:.2f}</b></div>
+            <div>1. Basamak Çekim: <b>{top_1bas_fmt}</b></div>
+            <div style="font-size: 7.8px; color: #555;">En Yüksek 1. Bas.: <b>{en_iyi_1bas}</b></div>
+        </div>
+        """
+
     uc_tarama_gecen = ilce_grup[ilce_grup['Gecilen Baraj Sayisi'] == 3]['İlçe'].tolist()
     uc_tarama_str = ", ".join(uc_tarama_gecen) if uc_tarama_gecen else "Henüz 3 taramada birden %70 barajını geçen ilçe bulunmamaktadır."
 
@@ -1346,6 +1469,19 @@ def get_istanbul_yonetici_ozeti_pdf(
                 <img src="data:image/png;base64,{r_b64}" width="530" />
             </div>
             """
+        if tarama_turu == 'Mamografi' and has_1bas:
+            r_1bas_b64 = create_istanbul_ilce_ranking_chart_base64(
+                ilce_grup,
+                '1. Basamak Mamografi',
+                baslik_etiket="İstanbul İl Geneli - 1. Basamak Mamografi İlçe Sıralaması ve Oranları (%)",
+                goster_hedef_cizgisi=False,
+            )
+            if r_1bas_b64:
+                ranking_charts_html += f"""
+                <div class="chart-box">
+                    <img src="data:image/png;base64,{r_1bas_b64}" width="530" />
+                </div>
+                """
 
     tablo_satirlari_html = ""
     for _, r in ilce_grup.iterrows():
@@ -1359,6 +1495,17 @@ def get_istanbul_yonetici_ozeti_pdf(
         gecilen_sayi = safe_int(r['Gecilen Baraj Sayisi'])
         baraj_rozet_renk = "#1e8449" if gecilen_sayi == 3 else ("#d68910" if gecilen_sayi >= 1 else "#c0392b")
 
+        birinci_bas_hucreler = ""
+        if has_1bas:
+            b1_sayi = f"{safe_int(r['1. Basamak Mamografi']):,}".replace(",", ".")
+            b1_oran = float(r['1. Basamak Mamografi Oranı'])
+            b1_sira = safe_int(r['1. Basamak Mamografi Sıra'])
+            birinci_bas_hucreler = f"""
+            <td style="color: #1f4e78; font-weight: bold;">%{b1_oran:.2f}</td>
+            <td><b>{b1_sira}.</b></td>
+            <td style="font-size: 7.2px; color: #555;">{b1_sayi}</td>
+            """
+
         tablo_satirlari_html += f"""
         <tr>
             <td><b>{safe_int(r['Genel Sıra'])}.</b></td>
@@ -1366,6 +1513,7 @@ def get_istanbul_yonetici_ozeti_pdf(
             <td>{format_oran_exec(r['Mamografi Oranı'])}</td>
             <td><b>{safe_int(r['Mamografi Sıra'])}.</b></td>
             <td style="font-size: 7.2px; color: #555;">{m_yap} / {m_ger}</td>
+            {birinci_bas_hucreler}
             <td>{format_oran_exec(r['Serviks Oranı'])}</td>
             <td><b>{safe_int(r['Serviks Sıra'])}.</b></td>
             <td style="font-size: 7.2px; color: #555;">{s_yap} / {s_ger}</td>
@@ -1376,6 +1524,9 @@ def get_istanbul_yonetici_ozeti_pdf(
             <td style="color: {baraj_rozet_renk}; font-weight: bold;">{gecilen_sayi} / 3</td>
         </tr>
         """
+
+    birinci_bas_ust_baslik = '<th colspan="3">1. Basamak Mamografi</th>' if has_1bas else ""
+    birinci_bas_alt_baslik = '<th>Oran</th><th>Sıra</th><th>Çekim</th>' if has_1bas else ""
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1396,11 +1547,11 @@ def get_istanbul_yonetici_ozeti_pdf(
         .header-info {{ text-align: center; font-size: 10.5px; margin-bottom: 14px; color: #7f8c8d; font-family: {font_family}; }}
         h2 {{ color: #2c3e50; font-size: 12.5px; border-bottom: 1.5px solid #34495e; padding-bottom: 3px; margin-top: 14px; margin-bottom: 8px; font-family: {font_family}; }}
         table {{ border-collapse: collapse; width: 100%; margin-bottom: 8px; }}
-        th, td {{ border: 1px solid #bdc3c7; padding: 3.5px 3px; font-size: 8px; font-family: {font_family}; text-align: center; }}
+        th, td {{ border: 1px solid #bdc3c7; padding: 3.5px 3px; font-size: 7.6px; font-family: {font_family}; text-align: center; }}
         th {{ background-color: #ecf0f1; font-weight: bold; }}
         .left-align {{ text-align: left; padding-left: 5px; }}
         .summary-table th {{ background-color: #2c3e50; color: white; font-size: 10.5px; padding: 6px; }}
-        .summary-table td {{ font-size: 9.5px; padding: 7px; line-height: 1.45; background-color: #f9fbfc; }}
+        .summary-table td {{ font-size: 9.5px; padding: 7px; line-height: 1.45; background-color: #f9fbfc; vertical-align: top; }}
         .chart-box {{ text-align: center; margin-top: 6px; margin-bottom: 10px; }}
         .legend-note {{ font-size: 8px; color: #555; margin-bottom: 6px; }}
     </style>
@@ -1421,6 +1572,7 @@ def get_istanbul_yonetici_ozeti_pdf(
                     <div>Gereken: <b>{ozet_kartlar['Mamografi']['top_ger']}</b> | Yapılan: <b>{ozet_kartlar['Mamografi']['top_yap']}</b></div>
                     <div>%70 Barajını Geçen: <b>{ozet_kartlar['Mamografi']['gecen_sayi']} / {toplam_ilce_sayisi} ilçe</b></div>
                     <div style="margin-top: 4px; font-size: 8px; color: #555;">En Yüksek: <b>{ozet_kartlar['Mamografi']['en_iyi']}</b><br>En Düşük: <b>{ozet_kartlar['Mamografi']['en_dusuk']}</b></div>
+                    {birinci_bas_kart_html}
                 </td>
                 <td>
                     <div style="font-size: 12.5px; margin-bottom: 3px;">İl Geneli Oran: {ozet_kartlar['Serviks']['il_oran_html']}</div>
@@ -1450,24 +1602,26 @@ def get_istanbul_yonetici_ozeti_pdf(
         </div>
         <table>
             <tr>
-                <th rowspan="2" width="5%">Genel<br>Sıra</th>
-                <th rowspan="2" class="left-align" width="13%">İlçe</th>
-                <th colspan="3" width="22%">Mamografi</th>
-                <th colspan="3" width="22%">Serviks</th>
-                <th colspan="3" width="22%">Kolorektal</th>
-                <th rowspan="2" width="8%">3 Tarama<br>Ort. (%)</th>
-                <th rowspan="2" width="8%">%70 Geçilen<br>Tarama</th>
+                <th rowspan="2">Genel<br>Sıra</th>
+                <th rowspan="2" class="left-align">İlçe</th>
+                <th colspan="3">Mamografi</th>
+                {birinci_bas_ust_baslik}
+                <th colspan="3">Serviks</th>
+                <th colspan="3">Kolorektal</th>
+                <th rowspan="2">3 Tarama<br>Ort. (%)</th>
+                <th rowspan="2">%70 Geçilen<br>Tarama</th>
             </tr>
             <tr>
-                <th width="7%">Oran</th>
-                <th width="5%">Sıra</th>
-                <th width="10%">Yapılan/Ger.</th>
-                <th width="7%">Oran</th>
-                <th width="5%">Sıra</th>
-                <th width="10%">Yapılan/Ger.</th>
-                <th width="7%">Oran</th>
-                <th width="5%">Sıra</th>
-                <th width="10%">Yapılan/Ger.</th>
+                <th>Oran</th>
+                <th>Sıra</th>
+                <th>Yapılan/Ger.</th>
+                {birinci_bas_alt_baslik}
+                <th>Oran</th>
+                <th>Sıra</th>
+                <th>Yapılan/Ger.</th>
+                <th>Oran</th>
+                <th>Sıra</th>
+                <th>Yapılan/Ger.</th>
             </tr>
             {tablo_satirlari_html}
         </table>
@@ -1489,9 +1643,11 @@ def get_ilce_rapor_pdf(
     ust_bilgi_b64=None,
     hazirlayan_birim="Kanser Tarama ve Önleme Programları Birimi",
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
+    birinci_basamak_map=None,
 ):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
+    has_1bas = isinstance(birinci_basamak_map, dict)
     
     aylar_str = _format_aylar_tek_tek(secilen_aylar)
     
@@ -1503,6 +1659,22 @@ def get_ilce_rapor_pdf(
             .fillna(0)
         )
         ilce_grup[f'{t} Sıra'] = ilce_grup[f'{t} Oranı'].rank(ascending=False, method='min').fillna(0).astype(int)
+
+    if has_1bas:
+        ilce_grup['1. Basamak Mamografi'] = ilce_grup['İlçe'].map(
+            lambda d: safe_int(birinci_basamak_map.get(d, 0))
+        )
+        ilce_grup['1. Basamak Mamografi Oranı'] = (
+            (ilce_grup['1. Basamak Mamografi'] / ilce_grup['Mamografi Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+        ilce_grup['1. Basamak Mamografi Sıra'] = (
+            ilce_grup['1. Basamak Mamografi Oranı']
+            .rank(ascending=False, method='min')
+            .fillna(0)
+            .astype(int)
+        )
         
     ilce_ozet = ilce_grup[ilce_grup['İlçe'] == secilen_ilce].iloc[0]
     ilce_detay = df[df['İlçe'] == secilen_ilce]
@@ -1530,6 +1702,27 @@ def get_ilce_rapor_pdf(
         if oran < 50.0:
             return f"<span style='color: red; font-weight: bold;'>%{oran:.2f} (Uyarı)</span>"
         return f"%{oran:.2f}"
+
+    m_yap_str = f"{safe_int(ilce_ozet['Mamografi Yapılan']):,}".replace(",", ".")
+    m_ger_str = f"{safe_int(ilce_ozet['Mamografi Gereken']):,}".replace(",", ".")
+    s_yap_str = f"{safe_int(ilce_ozet['Serviks Yapılan']):,}".replace(",", ".")
+    s_ger_str = f"{safe_int(ilce_ozet['Serviks Gereken']):,}".replace(",", ".")
+    k_yap_str = f"{safe_int(ilce_ozet['Kolorektal Yapılan']):,}".replace(",", ".")
+    k_ger_str = f"{safe_int(ilce_ozet['Kolorektal Gereken']):,}".replace(",", ".")
+
+    birinci_bas_mamografi_alt_html = ""
+    if has_1bas:
+        b1_sayi = safe_int(ilce_ozet['1. Basamak Mamografi'])
+        b1_sayi_str = f"{b1_sayi:,}".replace(",", ".")
+        b1_oran = float(ilce_ozet['1. Basamak Mamografi Oranı'])
+        b1_sira = safe_int(ilce_ozet['1. Basamak Mamografi Sıra'])
+        birinci_bas_mamografi_alt_html = f"""
+        <div style='border-top: 1px dashed #bdc3c7; margin-top: 6px; padding-top: 5px;'>
+            <div style='font-size: 9.5px; color: #1f4e78;'><b>1. Basamak Tarama:</b> %{b1_oran:.2f}</div>
+            <div style='font-size: 8.5px; color: #444; margin-top: 1px;'>1. Basamak Çekim: <b>{b1_sayi_str} / {m_ger_str}</b></div>
+            <div style='font-size: 9px; color: #1f4e78; margin-top: 1px;'>1. Basamak İstanbul Sırası: <b>{b1_sira}.</b></div>
+        </div>
+        """
 
     ust_baslik_html = _build_bilgi_notu_header_html(
         ust_bilgi_b64=ust_bilgi_b64,
@@ -1567,7 +1760,7 @@ def get_ilce_rapor_pdf(
         td {{ text-align: center; }}
         .left-align {{ text-align: left; }}
         .summary-table th {{ background-color: #34495e; color: white; }}
-        .summary-table td {{ font-size: 11px; padding: 8px; }}
+        .summary-table td {{ font-size: 10.5px; padding: 8px; vertical-align: top; }}
         .chart-box {{ text-align: center; margin-top: 8px; margin-bottom: 12px; }}
     </style>
     </head>
@@ -1582,9 +1775,22 @@ def get_ilce_rapor_pdf(
                 <th>Kolorektal Taraması</th>
             </tr>
             <tr>
-                <td>{format_oran(ilce_ozet['Mamografi Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Mamografi Sıra'])}.</span></td>
-                <td>{format_oran(ilce_ozet['Serviks Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Serviks Sıra'])}.</span></td>
-                <td>{format_oran(ilce_ozet['Kolorektal Oranı'])} <br><span style='font-size: 9px; color: #555;'>İstanbul Sırası: {safe_int(ilce_ozet['Kolorektal Sıra'])}.</span></td>
+                <td>
+                    <div><b>Toplam Tarama:</b> {format_oran(ilce_ozet['Mamografi Oranı'])}</div>
+                    <div style='font-size: 8.5px; color: #444; margin-top: 2px;'>Yapılan / Gereken: <b>{m_yap_str} / {m_ger_str}</b></div>
+                    <div style='font-size: 9px; color: #555; margin-top: 1px;'>İstanbul Sırası: <b>{safe_int(ilce_ozet['Mamografi Sıra'])}.</b></div>
+                    {birinci_bas_mamografi_alt_html}
+                </td>
+                <td>
+                    <div><b>Toplam Tarama:</b> {format_oran(ilce_ozet['Serviks Oranı'])}</div>
+                    <div style='font-size: 8.5px; color: #444; margin-top: 2px;'>Yapılan / Gereken: <b>{s_yap_str} / {s_ger_str}</b></div>
+                    <div style='font-size: 9px; color: #555; margin-top: 1px;'>İstanbul Sırası: <b>{safe_int(ilce_ozet['Serviks Sıra'])}.</b></div>
+                </td>
+                <td>
+                    <div><b>Toplam Tarama:</b> {format_oran(ilce_ozet['Kolorektal Oranı'])}</div>
+                    <div style='font-size: 8.5px; color: #444; margin-top: 2px;'>Yapılan / Gereken: <b>{k_yap_str} / {k_ger_str}</b></div>
+                    <div style='font-size: 9px; color: #555; margin-top: 1px;'>İstanbul Sırası: <b>{safe_int(ilce_ozet['Kolorektal Sıra'])}.</b></div>
+                </td>
             </tr>
         </table>
         
@@ -1692,9 +1898,15 @@ def render_ilce_bazli_rapor_fragment(
     ust_bilgi_b64,
     hazirlayan_birim_input,
     sunulacak_makam_input,
+    birinci_basamak_map=None,
 ):
     sirali_ay_isimleri = sort_month_labels(secilen_aylar)
     logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
+    b1_sig = (
+        sum(birinci_basamak_map.values()) + len(birinci_basamak_map)
+        if isinstance(birinci_basamak_map, dict)
+        else -1
+    )
 
     def render_istanbul_yonetici_ozeti_bolumu(key_prefix="main"):
         st.subheader("🏛️ İstanbul İl Geneli Yönetici Özeti Raporu (PDF)")
@@ -1712,6 +1924,7 @@ def render_ilce_bazli_rapor_fragment(
                 ust_bilgi_b64=ust_bilgi_b64,
                 hazirlayan_birim=hazirlayan_birim_input,
                 sunulacak_makam=sunulacak_makam_input,
+                birinci_basamak_map=birinci_basamak_map,
             )
 
         st.download_button(
@@ -1739,7 +1952,7 @@ def render_ilce_bazli_rapor_fragment(
             "PDF raporlarını tek bir `.zip` arşiv dosyası olarak oluşturup indirebilirsiniz."
         )
 
-        zip_cache_key = f"toplu_zip_v8_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}"
+        zip_cache_key = f"toplu_zip_v9_{'_'.join(sirali_ay_isimleri)}_{len(mevcut_ilceler)}_{safe_int(df['Mamografi Yapılan'].sum())}_{logo_hash}_{b1_sig}"
 
         if st.button("📦 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)", key="toplu_zip_olustur_btn"):
             if not mevcut_ilceler:
@@ -1761,6 +1974,7 @@ def render_ilce_bazli_rapor_fragment(
                             ust_bilgi_b64=ust_bilgi_b64,
                             hazirlayan_birim=hazirlayan_birim_input,
                             sunulacak_makam=sunulacak_makam_input,
+                            birinci_basamak_map=birinci_basamak_map,
                         )
                         zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
                         progress_bar.progress(idx / toplam_ilce)
@@ -1782,7 +1996,7 @@ def render_ilce_bazli_rapor_fragment(
         st.subheader(f"📑 {secilen_ilce} İlçesi Özel Değerlendirme Raporu")
         st.markdown(f"Bu rapor **{', '.join(sirali_ay_isimleri)}** dönemlerini kapsamaktadır.")
         st.markdown("Rapor İçeriği:")
-        st.markdown("- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı")
+        st.markdown("- **1.** İlçenin İstanbul genelindeki başarı sıralaması ve 3 Kanser türündeki özet oranı" + (" (1. Basamak Mamografi sayısı, oranı ve il sıralaması dahil)" if isinstance(birinci_basamak_map, dict) else ""))
         st.markdown("- **2.** 3 tarama türü için ASM'lerin **ilçe içi sırasını** ve **oranlarını** gösteren 3 ayrı grafik")
         st.markdown("- **3.** İlçeye bağlı tüm Aile Sağlığı Merkezlerinin (ASM) ve altındaki AHB birimlerinin **gereken**, **yapılan** tarama sayıları ile **başarı oranları**")
         st.markdown("- **%50'nin altında kalan oranlar için kırmızı uyarı vurgusu** ⚠️")
@@ -1796,6 +2010,7 @@ def render_ilce_bazli_rapor_fragment(
                 ust_bilgi_b64=ust_bilgi_b64,
                 hazirlayan_birim=hazirlayan_birim_input,
                 sunulacak_makam=sunulacak_makam_input,
+                birinci_basamak_map=birinci_basamak_map,
             )
         
         st.download_button(
@@ -2225,6 +2440,21 @@ st.title("📊 KAN-TAR Analiz Sistemi")
 
 st.sidebar.header("1. Veri Yükleme")
 yuklenen_dosyalar = st.sidebar.file_uploader("KAN-TAR Excel Dosyalarını Yükleyin", type=["xlsx", "xls"], accept_multiple_files=True)
+yuklenen_1bas_mamo_dosyalar = st.sidebar.file_uploader(
+    "1. Basamak Mamografi Excel Dosyasını Yükleyin",
+    type=["xlsx", "xls"],
+    accept_multiple_files=True,
+    key="birinci_basamak_mamo_uploader",
+)
+
+birinci_basamak_map = None
+if yuklenen_1bas_mamo_dosyalar:
+    try:
+        birinci_basamak_map = load_birinci_basamak_mamografi(yuklenen_1bas_mamo_dosyalar)
+        toplam_1bas_aktif = sum(birinci_basamak_map.values())
+        st.sidebar.success(f"✅ 1. Basamak Mamografi yüklendi (Toplam Aktif İşlem: {toplam_1bas_aktif:,})")
+    except Exception as e:
+        st.sidebar.error(f"1. Basamak Mamografi dosyası okunamadı: {e}")
 
 asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
 ust_bilgi_b64 = get_ust_bilgi_base64()
@@ -2331,6 +2561,18 @@ if yuklenen_dosyalar:
                     .replace([float('inf'), float('-inf')], 0)
                     .fillna(0)
                 )
+
+                has_1bas_mamo = (tarama_turu == "Mamografi" and isinstance(birinci_basamak_map, dict))
+                if has_1bas_mamo:
+                    ilce_grup['1. Basamak Mamografi'] = ilce_grup['İlçe'].map(
+                        lambda d: safe_int(birinci_basamak_map.get(d, 0))
+                    )
+                    ilce_grup['1. Basamak Oran (%)'] = (
+                        (ilce_grup['1. Basamak Mamografi'] / ilce_grup[gereken_kolon] * 100)
+                        .replace([float('inf'), float('-inf')], 0)
+                        .fillna(0)
+                    )
+
                 ilce_grup_sirali = ilce_grup.sort_values(by='Genel Oran (%)', ascending=False).reset_index(drop=True)
                 ilce_grup_sirali.index += 1
                 
@@ -2359,8 +2601,15 @@ if yuklenen_dosyalar:
 
                 ilce_grup_pdf = ilce_grup_sirali.copy()
                 ilce_grup_pdf['Genel Oran (%)'] = ilce_grup_pdf['Genel Oran (%)'].apply(lambda x: f"%{x:.2f}")
+                if has_1bas_mamo:
+                    ilce_grup_pdf['1. Basamak Oran (%)'] = ilce_grup_pdf['1. Basamak Oran (%)'].apply(lambda x: f"%{x:.2f}")
+
+                ilce_fmt_dict = {'Genel Oran (%)': "{:.2f}%", gereken_kolon: "{:.0f}", yapilan_kolon: "{:.0f}"}
+                if has_1bas_mamo:
+                    ilce_fmt_dict['1. Basamak Mamografi'] = "{:.0f}"
+                    ilce_fmt_dict['1. Basamak Oran (%)'] = "{:.2f}%"
                 
-                styler_ilce = ilce_grup_sirali.style.format({'Genel Oran (%)': "{:.2f}%", gereken_kolon: "{:.0f}", yapilan_kolon: "{:.0f}"})
+                styler_ilce = ilce_grup_sirali.style.format(ilce_fmt_dict)
                 styler_ilce = style_gradient_safe(styler_ilce, 'Genel Oran (%)', cmap_type='Blues')
                 st.dataframe(styler_ilce, use_container_width=True)
                 
@@ -2376,6 +2625,98 @@ if yuklenen_dosyalar:
                         key=f"{tarama_turu}_ilce_pdf_{secilen_ilce}",
                         ust_bilgi_b64=ust_bilgi_b64,
                     )
+
+                if has_1bas_mamo:
+                    st.markdown("---")
+                    st.subheader(f"🏥 1. Basamak Mamografi İlçe Başarı Sıralaması ({ilce_baslik})")
+
+                    tum_ilce_mamo = df.groupby('İlçe', as_index=False)[['Mamografi Gereken', 'Mamografi Yapılan']].sum()
+                    tum_ilce_mamo = tum_ilce_mamo[tum_ilce_mamo['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
+                    tum_ilce_mamo['1. Basamak Mamografi'] = tum_ilce_mamo['İlçe'].map(
+                        lambda d: safe_int(birinci_basamak_map.get(d, 0))
+                    )
+                    tum_ilce_mamo['1. Basamak Oran (%)'] = (
+                        (tum_ilce_mamo['1. Basamak Mamografi'] / tum_ilce_mamo['Mamografi Gereken'] * 100)
+                        .replace([float('inf'), float('-inf')], 0)
+                        .fillna(0)
+                    )
+                    tum_ilce_mamo = tum_ilce_mamo.sort_values(
+                        by=['1. Basamak Oran (%)', '1. Basamak Mamografi', 'İlçe'],
+                        ascending=[False, False, True],
+                    ).reset_index(drop=True)
+                    tum_ilce_mamo['1. Basamak İstanbul Sırası'] = tum_ilce_mamo.index + 1
+
+                    if secilen_ilce != "Tüm İlçeler":
+                        gosterim_1bas = tum_ilce_mamo[tum_ilce_mamo['İlçe'] == secilen_ilce].copy().reset_index(drop=True)
+                    else:
+                        gosterim_1bas = tum_ilce_mamo.copy()
+                    gosterim_1bas.index += 1
+
+                    b1_top_ger = gosterim_1bas['Mamografi Gereken'].sum()
+                    b1_top_yap = gosterim_1bas['1. Basamak Mamografi'].sum()
+                    b1_genel_oran = (b1_top_yap / b1_top_ger * 100) if b1_top_ger > 0 else 0.0
+
+                    bm1, bm2, bm3 = st.columns(3)
+                    bm1.metric("1. Basamak Toplam Çekim", f"{b1_top_yap:,.0f}")
+                    bm2.metric("1. Basamak Oran", f"%{b1_genel_oran:.2f}")
+                    if secilen_ilce != "Tüm İlçeler" and not gosterim_1bas.empty:
+                        bm3.metric("1. Basamak İstanbul Sırası", f"{safe_int(gosterim_1bas.iloc[0]['1. Basamak İstanbul Sırası'])}. İlçe")
+                    else:
+                        en_yuksek_satir = gosterim_1bas.iloc[0] if not gosterim_1bas.empty else None
+                        bm3.metric(
+                            "En Yüksek 1. Basamak İlçe",
+                            f"{en_yuksek_satir['İlçe']} (%{en_yuksek_satir['1. Basamak Oran (%)']:.2f})" if en_yuksek_satir is not None else "-"
+                        )
+
+                    if secilen_ilce == "Tüm İlçeler" and not gosterim_1bas.empty:
+                        max_y_1bas = max(35, float(gosterim_1bas['1. Basamak Oran (%)'].max()) * 1.18)
+                        fig_1bas_ilce = px.bar(
+                            gosterim_1bas,
+                            x='İlçe',
+                            y='1. Basamak Oran (%)',
+                            text='1. Basamak Oran (%)',
+                            title="İlçelere Göre 1. Basamak Mamografi Başarı Oranları (%)",
+                            color='1. Basamak Oran (%)',
+                            color_continuous_scale='Teal'
+                        )
+                        fig_1bas_ilce.update_traces(texttemplate='%{text:.2f}%', textposition='outside')
+                        fig_1bas_ilce.update_layout(xaxis_tickangle=-45, yaxis_range=[0, max_y_1bas])
+                        st.plotly_chart(fig_1bas_ilce, use_container_width=True)
+
+                    tablo_1bas_df = gosterim_1bas[[
+                        'İlçe', 'Mamografi Gereken', '1. Basamak Mamografi', '1. Basamak Oran (%)', '1. Basamak İstanbul Sırası'
+                    ]].copy()
+                    tablo_1bas_df.index = gosterim_1bas.index
+
+                    styler_1bas = tablo_1bas_df.style.format({
+                        'Mamografi Gereken': "{:.0f}",
+                        '1. Basamak Mamografi': "{:.0f}",
+                        '1. Basamak Oran (%)': "{:.2f}%",
+                        '1. Basamak İstanbul Sırası': "{:.0f}"
+                    })
+                    styler_1bas = style_gradient_safe(styler_1bas, '1. Basamak Oran (%)', cmap_type='Blues')
+                    st.dataframe(styler_1bas, use_container_width=True)
+
+                    tablo_1bas_pdf = tablo_1bas_df.copy()
+                    tablo_1bas_pdf['1. Basamak Oran (%)'] = tablo_1bas_pdf['1. Basamak Oran (%)'].apply(lambda x: f"%{x:.2f}")
+
+                    cb1_ex, cb1_pdf = st.columns(2)
+                    with cb1_ex:
+                        st.download_button(
+                            "📥 Excel İndir (1. Basamak İlçe)",
+                            data=get_excel(tablo_1bas_df),
+                            file_name="1_Basamak_Mamografi_Ilce_Siralama.xlsx",
+                            key="mamografi_1bas_ilce_ex"
+                        )
+                    with cb1_pdf:
+                        render_on_demand_pdf_button(
+                            df_pdf=tablo_1bas_pdf,
+                            title=f"{ilce_baslik} - 1. Basamak Mamografi İlçe Sıralaması",
+                            file_name="1_Basamak_Mamografi_Ilce_Siralama.pdf",
+                            button_label="📄 PDF İndir (1. Basamak İlçe)",
+                            key=f"mamografi_1bas_ilce_pdf_{secilen_ilce}",
+                            ust_bilgi_b64=ust_bilgi_b64,
+                        )
                 
                 st.markdown("---")
 
@@ -2465,6 +2806,7 @@ if yuklenen_dosyalar:
                     ust_bilgi_b64=ust_bilgi_b64,
                     hazirlayan_birim_input=hazirlayan_birim_input,
                     sunulacak_makam_input=sunulacak_makam_input,
+                    birinci_basamak_map=birinci_basamak_map,
                 )
                     
             with tab5:
