@@ -1,5 +1,7 @@
 import streamlit as st
 import pandas as pd
+import pandera as pa
+from pandera.errors import SchemaError
 import io
 import os
 import glob
@@ -1142,6 +1144,18 @@ def load_birinci_basamak_ggk(files):
     return counts
 
 
+
+# --- PANDERA SCHEMA DEFINITION ---
+KAN_TAR_SCHEMA = pa.DataFrameSchema({
+    "Birim Adı": pa.Column(str, coerce=True, nullable=True),
+    "Mamografi Gereken": pa.Column(float, coerce=True, nullable=True),
+    "Mamografi Oranı": pa.Column(float, coerce=True, nullable=True),
+    "Serviks Gereken": pa.Column(float, coerce=True, nullable=True),
+    "Serviks Oranı": pa.Column(float, coerce=True, nullable=True),
+    "Kolorektal Gereken": pa.Column(float, coerce=True, nullable=True),
+    "Kolorektal Oranı": pa.Column(float, coerce=True, nullable=True)
+})
+
 @st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
@@ -1232,7 +1246,14 @@ def load_data(files, asm_mapping, ilce_mapping=None):
         gerekli_kolonlar = ['Birim Adı', 'Mamografi Gereken', 'Mamografi Oranı', 'Serviks Gereken', 'Serviks Oranı', 'Kolorektal Gereken', 'Kolorektal Oranı']
         eksik_kolonlar = [k for k in gerekli_kolonlar if k not in df_old.columns]
         if eksik_kolonlar:
-            raise ValueError(f"'{dosya_adi}' dosyası geçerli bir KAN-TAR tablosu formatında değil (Eksik sütunlar: {', '.join(eksik_kolonlar)}).")
+            raise ValueError(f"'{dosya_adi}' dosyasında eksik sütunlar bulundu: {', '.join(eksik_kolonlar)}. Lütfen dosyanızın KAN-TAR formatına uygun olduğundan emin olun.")
+        
+        # Pandera Schema Validation
+        try:
+            df_old = KAN_TAR_SCHEMA.validate(df_old)
+        except SchemaError as e:
+            hatali_sutun = e.schema.name if hasattr(e.schema, 'name') else 'Bilinmiyor'
+            raise ValueError(f"'{dosya_adi}' dosyasında veri tipi uyumsuzluğu! Hatalı Sütun: '{hatali_sutun}'. Lütfen sütun verilerini kontrol edin.")
 
         if 'Birim ID' not in df_old.columns:
             df_old['Birim ID'] = (
@@ -3526,7 +3547,11 @@ if yuklenen_dosyalar:
         else:
             st.warning("Lütfen sol menüden analiz edilecek en az bir ay (dosya) seçin.")
 
+    except ValueError as ve:
+        st.error(f"🚨 Dosya Formatı Hatası: {ve}")
+        st.stop()
     except Exception as e:
-        st.error(f"Dosyalar okunurken bir hata oluştu. Hata detayı: {e}")
+        st.error(f"🚨 Beklenmeyen bir hata oluştu. Lütfen Excel dosyalarınızın yapısını kontrol edin. Detay: {e}")
+        st.stop()
 else:
     st.info("👈 Lütfen sol menüden analiz edilecek Excel dosyasını (veya dosyalarını) sisteme yükleyin.")
