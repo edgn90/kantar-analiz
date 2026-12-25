@@ -861,9 +861,9 @@ def get_active_asm_mapping(uploaded_mapping=None):
 @st.cache_data(show_spinner=False)
 def load_birinci_basamak_mamografi(files):
     """
-    1. Basamak Mamografi ilçe özeti Excel dosyalarından ilçe bazlı 'Aktif İşlem'
-    sayılarını okur. Listede hiç adı geçmeyen İstanbul ilçelerinin çekim sayısını
-    otomatik olarak 0 kabul eder.
+    1. Basamak Mamografi dosyalarından ilçe bazlı 'Aktif İşlem' sayılarını okur.
+    İster özet formatında (Ilce_Bazli_Ozet) ister ham kayıt listesi (AccessionList)
+    formatında olsun otomatik tespit edip ayrıştırır.
     """
     if not files:
         return None
@@ -877,6 +877,28 @@ def load_birinci_basamak_mamografi(files):
     for f in file_list:
         xls = pd.ExcelFile(f)
         sheet = 'Ilce_Bazli_Ozet' if 'Ilce_Bazli_Ozet' in xls.sheet_names else xls.sheet_names[0]
+        
+        # Önce ham veri listesi (AccessionList) formatında olup olmadığını kontrol et
+        df_test = pd.read_excel(xls, sheet_name=sheet, nrows=5)
+        if 'Erişim Numarası' in df_test.columns and 'Kurum' in df_test.columns:
+            df_raw = pd.read_excel(xls, sheet_name=sheet)
+            # İptal Tarihi boş olanlar (NaT) aktif çekimlerdir
+            if 'İptal Tarihi' in df_raw.columns:
+                df_raw = df_raw[df_raw['İptal Tarihi'].isna()]
+            
+            for kurum in df_raw['Kurum'].dropna():
+                raw_ilce = normalize_tr_text(str(kurum))
+                canonical = norm_to_canonical.get(raw_ilce)
+                if canonical is None:
+                    for k, v in norm_to_canonical.items():
+                        if k in raw_ilce:
+                            canonical = v
+                            break
+                if canonical:
+                    counts[canonical] += 1
+            continue
+
+        # Eski format (Özet Tablosu) işlem mantığı
         df_raw = pd.read_excel(xls, sheet_name=sheet, header=None)
 
         header_idx = 0
@@ -912,7 +934,7 @@ def load_birinci_basamak_mamografi(files):
 
         if ilce_col is None or aktif_col is None:
             raise ValueError(
-                f"'{f.name}' dosyasında 'İlçe' ve 'Aktif İşlem' sütunları bulunamadı."
+                f"'{getattr(f, 'name', 'dosya')}' dosyasında 'İlçe' ve 'Aktif İşlem' sütunları bulunamadı."
             )
 
         for _, row in df_mamo.iterrows():
