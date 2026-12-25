@@ -166,10 +166,81 @@ def _tr_title_district(val):
     return first_up + s_low[1:]
 
 
-def _parse_month_components(filename):
+def _extract_coverpage_period(xls):
     """
-    Dosya adından yıl ve ay bilgisini (Türkçe ay isimleri, ASCII karşılıkları veya
-    baştaki/yıl sonrasındaki ay numaraları üzerinden) ayrıştırır.
+    Excel dosyasındaki 'Coverpage' sayfasından 'Donem: YYYY-MM' hücresini okuyarak
+    (year, month) ikilisi döndürür. Sayfa veya dönem bilgisi yoksa (0, None) döner.
+    """
+    cover_sheet = next(
+        (s for s in xls.sheet_names if normalize_tr_text(s) == 'coverpage'),
+        None
+    )
+    if not cover_sheet:
+        return 0, None
+
+    try:
+        df_cov = pd.read_excel(xls, sheet_name=cover_sheet, header=None, nrows=25)
+    except Exception:
+        return 0, None
+
+    ay_sozlugu = {
+        'ocak': 1, 'subat': 2, 'mart': 3, 'nisan': 4,
+        'mayis': 5, 'haziran': 6, 'temmuz': 7, 'agustos': 8,
+        'eylul': 9, 'ekim': 10, 'kasim': 11, 'aralik': 12,
+    }
+
+    for _, row in df_cov.iterrows():
+        cells = [normalize_tr_text(v) for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
+        if not cells:
+            continue
+
+        candidates = cells + ([" ".join(cells)] if len(cells) > 1 else [])
+        for cell_norm in candidates:
+            m_donem = re.search(r'donem\s*[:=\-]?\s*(20\d{2})\s*[-/.]\s*0?(\d{1,2})\b', cell_norm)
+            if m_donem:
+                y, m = int(m_donem.group(1)), int(m_donem.group(2))
+                if 1 <= m <= 12:
+                    return y, m
+
+            if 'donem' in cell_norm:
+                y_m = re.search(r'(20\d{2})', cell_norm)
+                y_val = int(y_m.group(1)) if y_m else 0
+                for ay_adi, ay_no in ay_sozlugu.items():
+                    if re.search(rf'(?:^|[^a-z]){ay_adi}(?:[^a-z]|$)', cell_norm):
+                        return y_val, ay_no
+
+            m_iso = re.fullmatch(r'(20\d{2})\s*[-/.]\s*0?(\d{1,2})', cell_norm)
+            if m_iso:
+                y, m = int(m_iso.group(1)), int(m_iso.group(2))
+                if 1 <= m <= 12:
+                    return y, m
+
+    return 0, None
+
+
+def build_period_hints_from_df(df):
+    """
+    DataFrame üzerindeki 'Dosya (Ay)' ve 'Coverpage_Donem' sütunlarından
+    {dosya_adi: (yil, ay)} sözlüğü oluşturur.
+    """
+    if df is None or 'Dosya (Ay)' not in df.columns or 'Coverpage_Donem' not in df.columns:
+        return {}
+
+    hints = {}
+    pairs = df[['Dosya (Ay)', 'Coverpage_Donem']].dropna().drop_duplicates()
+    for _, row in pairs.iterrows():
+        donem_str = str(row['Coverpage_Donem']).strip()
+        m = re.fullmatch(r'(20\d{2})-(\d{2})', donem_str)
+        if m:
+            hints[row['Dosya (Ay)']] = (int(m.group(1)), int(m.group(2)))
+    return hints
+
+
+def _parse_month_components(filename, coverpage_period=None):
+    """
+    Öncelikle dosya adından yıl ve ay bilgisini ayrıştırır; dosya adı değiştiğinde
+    veya yıl/ay bilgisi eksik/belirsiz olduğunda Coverpage sayfasındaki 'Donem: YYYY-MM'
+    bilgisini ikincil doğrulama kaynağı olarak kullanır.
     """
     raw_name = str(filename).strip()
     clean_name = re.sub(r'\.(xlsx|xls)$', '', raw_name, flags=re.IGNORECASE)
@@ -185,10 +256,21 @@ def _parse_month_components(filename):
     ]
 
     month_num = None
+    explicit_month = False
+
     for ay_adi, ay_no in ay_sozlugu:
         if re.search(rf'(?:^|[^a-z]){ay_adi}(?:[^a-z]|$)', norm):
             month_num = ay_no
+            explicit_month = True
             break
+
+    if month_num is None and year > 0:
+        ym_match = re.search(r'20\d{2}[_\-\.\s]+0?(\d{1,2})(?:[^\d]|$)', norm)
+        if ym_match:
+            val = int(ym_match.group(1))
+            if 1 <= val <= 12:
+                month_num = val
+                explicit_month = True
 
     if month_num is None:
         lead_match = re.match(r'^0?(\d{1,2})(?:[^\d]|$)', norm)
@@ -196,12 +278,14 @@ def _parse_month_components(filename):
             val = int(lead_match.group(1))
             if 1 <= val <= 12:
                 month_num = val
-        if month_num is None and year > 0:
-            ym_match = re.search(r'20\d{2}[_\-\.\s]+0?(\d{1,2})(?:[^\d]|$)', norm)
-            if ym_match:
-                val = int(ym_match.group(1))
-                if 1 <= val <= 12:
-                    month_num = val
+
+    if coverpage_period and isinstance(coverpage_period, (tuple, list)) and len(coverpage_period) == 2:
+        cp_year, cp_month = coverpage_period
+        if year == 0 and isinstance(cp_year, int) and cp_year > 0:
+            year = cp_year
+        if isinstance(cp_month, int) and 1 <= cp_month <= 12:
+            if month_num is None or not explicit_month:
+                month_num = cp_month
 
     if month_num is None:
         fallback_num = re.search(r'^(\d+)', norm)
@@ -210,13 +294,17 @@ def _parse_month_components(filename):
     return year, month_num, raw_name
 
 
-def build_month_order_map(labels):
+def build_month_order_map(labels, period_hints=None):
     """
     Verilen dosya/ay etiketlerini Türkçe ay sırasına (ve birden fazla yıl varsa yıl sırasına)
     göre sıralayıp her etikete kronolojik sıra indeksi atar.
     """
     unique_labels = list(dict.fromkeys(labels))
-    parsed = {lbl: _parse_month_components(lbl) for lbl in unique_labels}
+    period_hints = period_hints or {}
+    parsed = {
+        lbl: _parse_month_components(lbl, coverpage_period=period_hints.get(lbl))
+        for lbl in unique_labels
+    }
     known_years = {y for (y, _, _) in parsed.values() if y > 0}
 
     if len(known_years) <= 1:
@@ -230,17 +318,17 @@ def build_month_order_map(labels):
     return {lbl: idx for idx, lbl in enumerate(ordered)}
 
 
-def sort_month_labels(labels):
-    order_map = build_month_order_map(labels)
+def sort_month_labels(labels, period_hints=None):
+    order_map = build_month_order_map(labels, period_hints=period_hints)
     return sorted(labels, key=lambda l: order_map.get(l, 999))
 
 
-def _format_aylar_tek_tek(secilen_aylar):
+def _format_aylar_tek_tek(secilen_aylar, period_hints=None):
     """
     Seçilen ay etiketlerini kronolojik sıraya göre dosya uzantılarından temizleyip
     tek tek virgülle ayrılmış metin haline getirir.
     """
-    sirali = sort_month_labels(secilen_aylar)
+    sirali = sort_month_labels(secilen_aylar, period_hints=period_hints)
     temiz_aylar = []
     for ay in sirali:
         temiz = re.sub(r'\.(xlsx|xls)$', '', str(ay).strip(), flags=re.IGNORECASE)
@@ -924,6 +1012,8 @@ def load_data(files, asm_mapping, ilce_mapping=None):
     for file in files:
         dosya_adi = file.name
         xls = pd.ExcelFile(file)
+        cp_year, cp_month = _extract_coverpage_period(xls)
+        coverpage_donem_str = f"{cp_year:04d}-{cp_month:02d}" if (cp_year > 0 and cp_month) else ""
         
         if 'Birim Bazında' in xls.sheet_names:
             df_test = pd.read_excel(xls, sheet_name='Birim Bazında', nrows=5)
@@ -949,6 +1039,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
                     .fillna("Bilinmiyor")
                 )
                 temp_df['Dosya (Ay)'] = dosya_adi
+                temp_df['Coverpage_Donem'] = coverpage_donem_str
                 
                 def get_col(df, keyword, val_type):
                     for c in df.columns:
@@ -1024,6 +1115,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
             
         df_old_final = df_old[['Birim Adı', 'Birim ID', 'Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].copy()
         df_old_final['Dosya (Ay)'] = dosya_adi
+        df_old_final['Coverpage_Donem'] = coverpage_donem_str
         tum_veriler.append(df_old_final)
 
     combined_df = pd.concat(tum_veriler, ignore_index=True)
@@ -1402,6 +1494,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
     birinci_basamak_map=None,
     birinci_basamak_hpv_map=None,
+    period_hints=None,
 ):
     """
     Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
@@ -1411,7 +1504,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
 
-    aylar_str = _format_aylar_tek_tek(secilen_aylar)
+    aylar_str = _format_aylar_tek_tek(secilen_aylar, period_hints=period_hints)
     has_1bas = isinstance(birinci_basamak_map, dict)
     has_1bas_hpv = isinstance(birinci_basamak_hpv_map, dict)
 
@@ -1832,13 +1925,14 @@ def get_ilce_rapor_pdf(
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
     birinci_basamak_map=None,
     birinci_basamak_hpv_map=None,
+    period_hints=None,
 ):
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
     has_1bas = isinstance(birinci_basamak_map, dict)
     has_1bas_hpv = isinstance(birinci_basamak_hpv_map, dict)
     
-    aylar_str = _format_aylar_tek_tek(secilen_aylar)
+    aylar_str = _format_aylar_tek_tek(secilen_aylar, period_hints=period_hints)
     
     ilce_grup = df.groupby('İlçe')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
     for t in ['Mamografi', 'Serviks', 'Kolorektal']:
@@ -2120,8 +2214,9 @@ def render_ilce_bazli_rapor_fragment(
     sunulacak_makam_input,
     birinci_basamak_map=None,
     birinci_basamak_hpv_map=None,
+    period_hints=None,
 ):
-    sirali_ay_isimleri = sort_month_labels(secilen_aylar)
+    sirali_ay_isimleri = sort_month_labels(secilen_aylar, period_hints=period_hints)
     logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
     b1_mamo_sig = (
         sum(birinci_basamak_map.values()) + len(birinci_basamak_map)
@@ -2153,6 +2248,7 @@ def render_ilce_bazli_rapor_fragment(
                 sunulacak_makam=sunulacak_makam_input,
                 birinci_basamak_map=birinci_basamak_map,
                 birinci_basamak_hpv_map=birinci_basamak_hpv_map,
+                period_hints=period_hints,
             )
 
         st.download_button(
@@ -2204,6 +2300,7 @@ def render_ilce_bazli_rapor_fragment(
                             sunulacak_makam=sunulacak_makam_input,
                             birinci_basamak_map=birinci_basamak_map,
                             birinci_basamak_hpv_map=birinci_basamak_hpv_map,
+                            period_hints=period_hints,
                         )
                         zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
                         progress_bar.progress(idx / toplam_ilce)
@@ -2248,6 +2345,7 @@ def render_ilce_bazli_rapor_fragment(
                 sunulacak_makam=sunulacak_makam_input,
                 birinci_basamak_map=birinci_basamak_map,
                 birinci_basamak_hpv_map=birinci_basamak_hpv_map,
+                period_hints=period_hints,
             )
         
         st.download_button(
@@ -2304,6 +2402,7 @@ def render_ilce_bazli_rapor_fragment(
 @fragment_decorator
 def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar, ust_bilgi_b64):
     st.subheader("📈 Aylık Trend ve Gelişim Analizi")
+    period_hints = build_period_hints_from_df(df_filtrelenmis_ay)
     
     if len(secilen_aylar) < 2:
         st.info("Trend analizi yapabilmek için sol menüden en az 2 farklı ay (dosya) seçmelisiniz.")
@@ -2327,7 +2426,7 @@ def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar,
     
     trend_grup = trend_df_raw.groupby('Dosya (Ay)')[['Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].sum().reset_index()
     
-    month_order_map_trend = build_month_order_map(trend_grup['Dosya (Ay)'].tolist())
+    month_order_map_trend = build_month_order_map(trend_grup['Dosya (Ay)'].tolist(), period_hints=period_hints)
     trend_grup['Ay_Sira'] = trend_grup['Dosya (Ay)'].map(month_order_map_trend)
     trend_grup = trend_grup.sort_values('Ay_Sira').drop('Ay_Sira', axis=1).reset_index(drop=True)
     
@@ -2425,7 +2524,7 @@ def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar,
         group_cols = ['İlçe', 'ASM Adı', 'Birim Adı']
         entity_col = 'Birim Adı'
 
-    sirali_dosyalar_matris = sort_month_labels(matris_base_df['Dosya (Ay)'].unique().tolist())
+    sirali_dosyalar_matris = sort_month_labels(matris_base_df['Dosya (Ay)'].unique().tolist(), period_hints=period_hints)
 
     if len(sirali_dosyalar_matris) >= 2 and not matris_base_df.empty:
         temiz_ay_etiketleri = {}
@@ -2590,6 +2689,7 @@ def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar,
 @fragment_decorator
 def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b64):
     st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
+    period_hints = build_period_hints_from_df(df_filtrelenmis_ay)
     st.markdown("Bu sekmede, seçilen ilçe ve aylar kapsamında **birim özelinde hangi aylarda sıfır tarama yapıldığı** ve **kaç kez sıfır alındığı** tarama türüne göre ayrı sekmelerde listelenmektedir.")
     
     if secilen_ilce != "Tüm İlçeler":
@@ -2610,7 +2710,7 @@ def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b6
             st.success(f"🎉 Tebrikler! Seçilen kriterlerde **{tarama_turu}** taraması sıfır olan birim bulunmuyor.")
             return
 
-        month_order_map_acil = build_month_order_map(df_zero['Dosya (Ay)'].tolist())
+        month_order_map_acil = build_month_order_map(df_zero['Dosya (Ay)'].tolist(), period_hints=period_hints)
         df_zero['Ay_Sira'] = df_zero['Dosya (Ay)'].map(month_order_map_acil)
         df_zero['Ay_Temiz'] = df_zero['Dosya (Ay)'].apply(clean_month_name_acil)
         df_zero = df_zero.sort_values(['Ay_Sira', 'Dosya (Ay)'])
@@ -2720,11 +2820,12 @@ with st.sidebar.expander("📝 Bilgi Notu Künye Bilgileri"):
 if yuklenen_dosyalar:
     try:
         df_ham = load_data(yuklenen_dosyalar, asm_mapping, ilce_mapping)
+        period_hints = build_period_hints_from_df(df_ham)
         
         st.sidebar.header("2. Filtreleme Seçenekleri")
         
         with st.sidebar.form(key="filtre_form"):
-            ay_secenekleri = sort_month_labels(df_ham['Dosya (Ay)'].unique().tolist())
+            ay_secenekleri = sort_month_labels(df_ham['Dosya (Ay)'].unique().tolist(), period_hints=period_hints)
             secilen_aylar = st.multiselect("Analiz Edilecek Ayları Seçin", options=ay_secenekleri, default=ay_secenekleri)
             
             st.markdown("---")
@@ -3167,6 +3268,7 @@ if yuklenen_dosyalar:
                     sunulacak_makam_input=sunulacak_makam_input,
                     birinci_basamak_map=birinci_basamak_map,
                     birinci_basamak_hpv_map=birinci_basamak_hpv_map,
+                    period_hints=period_hints,
                 )
                     
             with tab5:
@@ -3202,7 +3304,7 @@ if yuklenen_dosyalar:
                     else:
                         eslesmeyen_ozet = eslesmeyen_ham.groupby(['İlçe', 'Birim Adı', 'Birim ID'], as_index=False).agg(
                             **{
-                                'Görüldüğü Aylar': ('Dosya (Ay)', lambda x: ', '.join(sort_month_labels(list(dict.fromkeys(x)))))
+                                'Görüldüğü Aylar': ('Dosya (Ay)', lambda x: ', '.join(sort_month_labels(list(dict.fromkeys(x)), period_hints=period_hints)))
                             }
                         ).sort_values(by=['İlçe', 'Birim Adı']).reset_index(drop=True)
                         eslesmeyen_ozet.index += 1
