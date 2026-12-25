@@ -1004,7 +1004,7 @@ def load_birinci_basamak_mamografi(files):
 
 
 @st.cache_data(show_spinner=False)
-def load_birinci_basamak_hpv(files):
+def load_birinci_basamak_hpv(files, secilen_aylar=None, period_hints=None):
     """
     1. Basamak HPV tarama dosyalarından ilçe bazlı tarama sayılarını okur.
     İster özet formatında (Ilce_Bazli_Ozet) ister ham kayıt listesi (BarkodList)
@@ -1040,6 +1040,14 @@ def load_birinci_basamak_hpv(files):
             if 'İstem Zamanı' in df_raw.columns:
                 df_raw['İstem Zamanı'] = pd.to_datetime(df_raw['İstem Zamanı'], errors='coerce')
                 df_raw = df_raw[df_raw['İstem Zamanı'].notna()]
+                
+                # Ay filtresi aktifse, sadece seçilen aylara ait verileri tut
+                if secilen_aylar and period_hints:
+                    gecerli_yillar_aylar = set(period_hints.get(ay) for ay in secilen_aylar if period_hints.get(ay))
+                    if gecerli_yillar_aylar:
+                        def ay_kontrol(dt):
+                            return (dt.year, dt.month) in gecerli_yillar_aylar
+                        df_raw = df_raw[df_raw['İstem Zamanı'].apply(ay_kontrol)]
 
             for kurum in df_raw['Istem Yapan Kurum'].dropna():
                 raw_ilce = normalize_tr_text(str(kurum))
