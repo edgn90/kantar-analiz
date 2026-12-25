@@ -3024,6 +3024,10 @@ if yuklenen_dosyalar:
                 min_value=0, max_value=100, value=(0, 100), step=1
             )
             
+            st.subheader("4. Gelişmiş Filtreler")
+            min_gereken = st.number_input("Minimum Gereken Tarama Sayısı", min_value=0, value=0, step=50, help="Sadece gereken tarama sayısı bu değerden büyük veya eşit olanları gösterir.")
+            en_dusuk_n = st.number_input("En Düşük Oranlı 'N' Kaydı Göster (0 = Devre Dışı)", min_value=0, value=0, step=1, help="Sıralamada sadece en düşük başarı oranına sahip N adet ASM/Birimi gösterir.")
+
             calistir_butonu = st.form_submit_button(label="Çalıştır 🚀")
 
         if secilen_aylar:
@@ -3374,6 +3378,13 @@ if yuklenen_dosyalar:
                 )
                 
                 asm_grup_aralikli = asm_grup[(asm_grup[hedef_kolon] >= min_oran) & (asm_grup[hedef_kolon] <= max_oran)]
+                
+                # Gelişmiş Filtreler: Minimum Gereken ve En Düşük N
+                if min_gereken > 0:
+                    asm_grup_aralikli = asm_grup_aralikli[asm_grup_aralikli[gereken_kolon] >= min_gereken]
+                if en_dusuk_n > 0:
+                    asm_grup_aralikli = asm_grup_aralikli.nsmallest(en_dusuk_n, hedef_kolon)
+                
                 asm_grup_sirali = asm_grup_aralikli.sort_values(by=hedef_kolon, ascending=False).reset_index(drop=True)
                 asm_grup_sirali.index += 1
 
