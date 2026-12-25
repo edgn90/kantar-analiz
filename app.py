@@ -1006,9 +1006,9 @@ def load_birinci_basamak_mamografi(files):
 @st.cache_data(show_spinner=False)
 def load_birinci_basamak_hpv(files):
     """
-    1. Basamak HPV tarama Excel dosyalarından ilçe bazlı 'Toplam Tarama'
-    (veya eşdeğer aktif işlem/tarama) sayılarını okur. Listede hiç adı geçmeyen
-    İstanbul ilçelerinin tarama sayısını otomatik olarak 0 kabul eder.
+    1. Basamak HPV tarama dosyalarından ilçe bazlı tarama sayılarını okur.
+    İster özet formatında (Ilce_Bazli_Ozet) ister ham kayıt listesi (BarkodList)
+    formatında olsun otomatik tespit edip ayrıştırır.
     """
     if not files:
         return None
@@ -1025,6 +1025,68 @@ def load_birinci_basamak_hpv(files):
             (s for s in xls.sheet_names if normalize_tr_text(s) in ("ilce_bazli_ozet", "ilce bazli ozet")),
             xls.sheet_names[0],
         )
+
+        # Ham veri listesi (BarkodList) formatı kontrolü
+        df_test = pd.read_excel(xls, sheet_name=sheet, nrows=5)
+        if 'Istem Yapan Kurum' in df_test.columns:
+            df_raw = pd.read_excel(xls, sheet_name=sheet)
+            
+            # İptal Zamanı boş olanlar (NaT) aktif taramalardır
+            if 'İptal Zamanı' in df_raw.columns:
+                df_raw['İptal Zamanı'] = pd.to_datetime(df_raw['İptal Zamanı'], errors='coerce')
+                df_raw = df_raw[df_raw['İptal Zamanı'].isna()]
+
+            # Geçerli bir istem zamanı olmayan satırları atla
+            if 'İstem Zamanı' in df_raw.columns:
+                df_raw['İstem Zamanı'] = pd.to_datetime(df_raw['İstem Zamanı'], errors='coerce')
+                df_raw = df_raw[df_raw['İstem Zamanı'].notna()]
+
+            for kurum in df_raw['Istem Yapan Kurum'].dropna():
+                raw_ilce = normalize_tr_text(str(kurum))
+                canonical = norm_to_canonical.get(raw_ilce)
+                if canonical is None:
+                    for k, v in norm_to_canonical.items():
+                        if k in raw_ilce:
+                            canonical = v
+                            break
+                
+                # Manuel eşleştirme desteği (İlçe adı geçmeyen özel kurumlar)
+                if canonical is None:
+                    ozel_eslestirmeler = {
+                        "sureyyapasa": "Maltepe",
+                        "kanuni sultan suleyman": "Küçükçekmece",
+                        "cam ve sakura": "Başakşehir",
+                        "lutfi kirdar": "Kartal",
+                        "sadi konuk": "Bakırköy",
+                        "cemil tascioglu": "Şişli",
+                        "haseki": "Fatih",
+                        "samatya": "Fatih",
+                        "suleymaniye": "Zeytinburnu",
+                        "istanbul egitim ve arastirma": "Fatih",
+                        "ilhan varank": "Sancaktepe",
+                        "marmara universitesi": "Pendik",
+                        "haydarpasa": "Kadıköy",
+                        "erenkoy": "Kadıköy",
+                        "baltalimani": "Sarıyer",
+                        "yedikule": "Zeytinburnu",
+                        "sisli etfal": "Şişli",
+                        "istinye": "Sarıyer",
+                        "taksim": "Beyoğlu",
+                        "zeynep kamil": "Üsküdar",
+                        "mobil ketem istanbul-3": "Mobil Ketem"
+                    }
+                    for anahtar, ilce in ozel_eslestirmeler.items():
+                        if anahtar in raw_ilce:
+                            canonical = ilce
+                            break
+
+                if canonical:
+                    if canonical not in counts:
+                        counts[canonical] = 0
+                    counts[canonical] += 1
+            continue
+
+        # Eski format (Özet Tablosu) işlem mantığı
         df_raw = pd.read_excel(xls, sheet_name=sheet, header=None)
 
         header_idx = 0
@@ -1074,7 +1136,7 @@ def load_birinci_basamak_hpv(files):
 
         if ilce_col is None or val_col is None:
             raise ValueError(
-                f"'{f.name}' dosyasında 'İlçe' ve 'Toplam Tarama' sütunları bulunamadı."
+                f"'{getattr(f, 'name', 'dosya')}' dosyasında 'İlçe' ve 'Toplam Tarama' sütunları bulunamadı."
             )
 
         for _, row in df_hpv.iterrows():
@@ -1093,7 +1155,40 @@ def load_birinci_basamak_hpv(files):
                     if k in raw_ilce:
                         canonical = v
                         break
+                        
+            # Manuel eşleştirme
+            if canonical is None:
+                ozel_eslestirmeler = {
+                    "sureyyapasa": "Maltepe",
+                    "kanuni sultan suleyman": "Küçükçekmece",
+                    "cam ve sakura": "Başakşehir",
+                    "lutfi kirdar": "Kartal",
+                    "sadi konuk": "Bakırköy",
+                    "cemil tascioglu": "Şişli",
+                    "haseki": "Fatih",
+                    "samatya": "Fatih",
+                    "suleymaniye": "Zeytinburnu",
+                    "istanbul egitim ve arastirma": "Fatih",
+                    "ilhan varank": "Sancaktepe",
+                    "marmara universitesi": "Pendik",
+                    "haydarpasa": "Kadıköy",
+                    "erenkoy": "Kadıköy",
+                    "baltalimani": "Sarıyer",
+                    "yedikule": "Zeytinburnu",
+                    "sisli etfal": "Şişli",
+                    "istinye": "Sarıyer",
+                    "taksim": "Beyoğlu",
+                    "zeynep kamil": "Üsküdar",
+                    "mobil ketem istanbul-3": "Mobil Ketem"
+                }
+                for anahtar, ilce in ozel_eslestirmeler.items():
+                    if anahtar in raw_ilce:
+                        canonical = ilce
+                        break
+
             if canonical:
+                if canonical not in counts:
+                    counts[canonical] = 0
                 counts[canonical] += safe_int(row[val_col])
 
     return counts
