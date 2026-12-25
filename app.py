@@ -2912,6 +2912,22 @@ if yuklenen_1bas_hpv_dosyalar:
     except Exception as e:
         st.sidebar.error(f"1. Basamak HPV Tarama dosyası okunamadı: {e}")
 
+yuklenen_1bas_ggk_dosyalar = st.sidebar.file_uploader(
+    "1. Basamak GGK Tarama Excel Dosyasını Yükleyin",
+    type=["xlsx", "xls"],
+    accept_multiple_files=True,
+    key="birinci_basamak_ggk_uploader",
+)
+
+birinci_basamak_ggk_map = None
+if yuklenen_1bas_ggk_dosyalar:
+    try:
+        birinci_basamak_ggk_map = load_birinci_basamak_ggk(yuklenen_1bas_ggk_dosyalar)
+        toplam_1bas_ggk_aktif = sum(birinci_basamak_ggk_map.values())
+        st.sidebar.success(f"✅ 1. Basamak GGK Taraması yüklendi (Toplam Tarama: {toplam_1bas_ggk_aktif:,})")
+    except Exception as e:
+        st.sidebar.error(f"1. Basamak GGK Tarama dosyası okunamadı: {e}")
+
 asm_mapping, ilce_mapping, aktif_eslestirme_adi = get_active_asm_mapping()
 ust_bilgi_b64 = get_ust_bilgi_base64()
 kantar_logo_b64 = get_kantar_logo_base64()
