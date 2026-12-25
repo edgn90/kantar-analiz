@@ -901,7 +901,42 @@ def load_birinci_basamak_mamografi(files):
                         if k in raw_ilce:
                             canonical = v
                             break
+                
+                # Manuel eşleştirme sözlüğü (İlçe adı geçmeyen özel kurumlar)
+                if canonical is None:
+                    ozel_eslestirmeler = {
+                        "sureyyapasa": "Maltepe",
+                        "kanuni sultan suleyman": "Küçükçekmece",
+                        "cam ve sakura": "Başakşehir",
+                        "lutfi kirdar": "Kartal",
+                        "sadi konuk": "Bakırköy",
+                        "cemil tascioglu": "Şişli",
+                        "haseki": "Fatih",
+                        "samatya": "Fatih",
+                        "suleymaniye": "Zeytinburnu",
+                        "istanbul egitim ve arastirma": "Fatih",
+                        "ilhan varank": "Sancaktepe",
+                        "marmara universitesi": "Pendik",
+                        "haydarpasa": "Kadıköy",
+                        "erenkoy": "Kadıköy",
+                        "baltalimani": "Sarıyer",
+                        "yedikule": "Zeytinburnu",
+                        "sisli etfal": "Şişli",
+                        "istinye": "Sarıyer",
+                        "taksim": "Beyoğlu",
+                        "zeynep kamil": "Üsküdar",
+                        "mobil ketem istanbul-3": "Mobil Ketem"
+                    }
+                    for anahtar, ilce in ozel_eslestirmeler.items():
+                        if anahtar in raw_ilce:
+                            canonical = ilce
+                            break
+
                 if canonical:
+                    # Eğer 'Mobil Ketem' gibi İstanbul 39 ilçe listesinde olmayan bir değer dönerse 
+                    # counts dictionary'sinde key hatası almamak için kontrol edelim
+                    if canonical not in counts:
+                        counts[canonical] = 0
                     counts[canonical] += 1
             continue
 
