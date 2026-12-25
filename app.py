@@ -166,6 +166,26 @@ def _tr_title_district(val):
     return first_up + s_low[1:]
 
 
+AY_ISIMLERI_TR = {
+    1: "Ocak", 2: "Şubat", 3: "Mart", 4: "Nisan",
+    5: "Mayıs", 6: "Haziran", 7: "Temmuz", 8: "Ağustos",
+    9: "Eylül", 10: "Ekim", 11: "Kasım", 12: "Aralık",
+}
+
+
+def _format_coverpage_period_label(year, month, fallback=""):
+    """
+    Coverpage sayfasından okunan (yıl, ay) ikilisini okunabilir Türkçe dönem etiketine
+    dönüştürür (ör. (2026, 11) -> 'Kasım 2026').
+    """
+    if isinstance(month, int) and 1 <= month <= 12:
+        ay_adi = AY_ISIMLERI_TR[month]
+        if isinstance(year, int) and year > 0:
+            return f"{ay_adi} {year}"
+        return ay_adi
+    return str(fallback).strip()
+
+
 def _extract_coverpage_period(xls):
     """
     Excel dosyasındaki 'Coverpage' sayfasından 'Donem: YYYY-MM' hücresini okuyarak
@@ -179,7 +199,7 @@ def _extract_coverpage_period(xls):
         return 0, None
 
     try:
-        df_cov = pd.read_excel(xls, sheet_name=cover_sheet, header=None, nrows=25)
+        df_cov = pd.read_excel(xls, sheet_name=cover_sheet, header=None, nrows=30)
     except Exception:
         return 0, None
 
@@ -196,9 +216,15 @@ def _extract_coverpage_period(xls):
 
         candidates = cells + ([" ".join(cells)] if len(cells) > 1 else [])
         for cell_norm in candidates:
-            m_donem = re.search(r'donem\s*[:=\-]?\s*(20\d{2})\s*[-/.]\s*0?(\d{1,2})\b', cell_norm)
+            m_donem = re.search(r'donem\s*[:=\-]?\s*(20\d{2})\s*[-/.]\s*0?(\d{1,2})(?:\b|[-/.])', cell_norm)
             if m_donem:
                 y, m = int(m_donem.group(1)), int(m_donem.group(2))
+                if 1 <= m <= 12:
+                    return y, m
+
+            m_donem_rev = re.search(r'donem\s*[:=\-]?\s*0?(\d{1,2})\s*[-/.]\s*(20\d{2})\b', cell_norm)
+            if m_donem_rev:
+                m, y = int(m_donem_rev.group(1)), int(m_donem_rev.group(2))
                 if 1 <= m <= 12:
                     return y, m
 
@@ -209,7 +235,7 @@ def _extract_coverpage_period(xls):
                     if re.search(rf'(?:^|[^a-z]){ay_adi}(?:[^a-z]|$)', cell_norm):
                         return y_val, ay_no
 
-            m_iso = re.fullmatch(r'(20\d{2})\s*[-/.]\s*0?(\d{1,2})', cell_norm)
+            m_iso = re.fullmatch(r'(20\d{2})\s*[-/.]\s*0?(\d{1,2})(?:\s*[-/.]\s*\d{1,2}(?:\s+00:00:00)?)?', cell_norm)
             if m_iso:
                 y, m = int(m_iso.group(1)), int(m_iso.group(2))
                 if 1 <= m <= 12:
@@ -221,7 +247,7 @@ def _extract_coverpage_period(xls):
 def build_period_hints_from_df(df):
     """
     DataFrame üzerindeki 'Dosya (Ay)' ve 'Coverpage_Donem' sütunlarından
-    {dosya_adi: (yil, ay)} sözlüğü oluşturur.
+    {donem_etiketi: (yil, ay)} sözlüğü oluşturur.
     """
     if df is None or 'Dosya (Ay)' not in df.columns or 'Coverpage_Donem' not in df.columns:
         return {}
@@ -230,74 +256,45 @@ def build_period_hints_from_df(df):
     pairs = df[['Dosya (Ay)', 'Coverpage_Donem']].dropna().drop_duplicates()
     for _, row in pairs.iterrows():
         donem_str = str(row['Coverpage_Donem']).strip()
-        m = re.fullmatch(r'(20\d{2})-(\d{2})', donem_str)
+        m = re.fullmatch(r'(\d{4})-(\d{2})', donem_str)
         if m:
-            hints[row['Dosya (Ay)']] = (int(m.group(1)), int(m.group(2)))
+            y_val, m_val = int(m.group(1)), int(m.group(2))
+            if 1 <= m_val <= 12:
+                hints[row['Dosya (Ay)']] = (y_val, m_val)
     return hints
 
 
-def _parse_month_components(filename, coverpage_period=None):
+def _parse_month_components(label, coverpage_period=None):
     """
-    Öncelikle dosya adından yıl ve ay bilgisini ayrıştırır; dosya adı değiştiğinde
-    veya yıl/ay bilgisi eksik/belirsiz olduğunda Coverpage sayfasındaki 'Donem: YYYY-MM'
-    bilgisini ikincil doğrulama kaynağı olarak kullanır.
+    Dosya adını dikkate almaz; yalnızca Coverpage sayfasından okunan (yıl, ay)
+    bilgisini kullanarak kronolojik sıralama anahtarı döndürür.
     """
-    raw_name = str(filename).strip()
-    clean_name = re.sub(r'\.(xlsx|xls)$', '', raw_name, flags=re.IGNORECASE)
-    norm = normalize_tr_text(clean_name)
-
-    year_match = re.search(r'(20\d{2})', norm)
-    year = int(year_match.group(1)) if year_match else 0
-
-    ay_sozlugu = [
-        ('ocak', 1), ('subat', 2), ('mart', 3), ('nisan', 4),
-        ('mayis', 5), ('haziran', 6), ('temmuz', 7), ('agustos', 8),
-        ('eylul', 9), ('ekim', 10), ('kasim', 11), ('aralik', 12),
-    ]
-
-    month_num = None
-    explicit_month = False
-
-    for ay_adi, ay_no in ay_sozlugu:
-        if re.search(rf'(?:^|[^a-z]){ay_adi}(?:[^a-z]|$)', norm):
-            month_num = ay_no
-            explicit_month = True
-            break
-
-    if month_num is None and year > 0:
-        ym_match = re.search(r'20\d{2}[_\-\.\s]+0?(\d{1,2})(?:[^\d]|$)', norm)
-        if ym_match:
-            val = int(ym_match.group(1))
-            if 1 <= val <= 12:
-                month_num = val
-                explicit_month = True
-
-    if month_num is None:
-        lead_match = re.match(r'^0?(\d{1,2})(?:[^\d]|$)', norm)
-        if lead_match:
-            val = int(lead_match.group(1))
-            if 1 <= val <= 12:
-                month_num = val
+    raw_name = str(label).strip()
 
     if coverpage_period and isinstance(coverpage_period, (tuple, list)) and len(coverpage_period) == 2:
         cp_year, cp_month = coverpage_period
-        if year == 0 and isinstance(cp_year, int) and cp_year > 0:
-            year = cp_year
-        if isinstance(cp_month, int) and 1 <= cp_month <= 12:
-            if month_num is None or not explicit_month:
-                month_num = cp_month
+        year = int(cp_year) if isinstance(cp_year, int) and cp_year > 0 else 0
+        month_num = int(cp_month) if isinstance(cp_month, int) and 1 <= cp_month <= 12 else 99
+        return year, month_num, raw_name
 
-    if month_num is None:
-        fallback_num = re.search(r'^(\d+)', norm)
-        month_num = int(fallback_num.group(1)) if fallback_num else 99
+    norm = normalize_tr_text(raw_name)
+    ay_sozlugu = {
+        'ocak': 1, 'subat': 2, 'mart': 3, 'nisan': 4,
+        'mayis': 5, 'haziran': 6, 'temmuz': 7, 'agustos': 8,
+        'eylul': 9, 'ekim': 10, 'kasim': 11, 'aralik': 12,
+    }
+    m_can = re.fullmatch(r'([a-z]+)(?:\s+(20\d{2}))?', norm)
+    if m_can and m_can.group(1) in ay_sozlugu:
+        y_val = int(m_can.group(2)) if m_can.group(2) else 0
+        return y_val, ay_sozlugu[m_can.group(1)], raw_name
 
-    return year, month_num, raw_name
+    return 0, 99, raw_name
 
 
 def build_month_order_map(labels, period_hints=None):
     """
-    Verilen dosya/ay etiketlerini Türkçe ay sırasına (ve birden fazla yıl varsa yıl sırasına)
-    göre sıralayıp her etikete kronolojik sıra indeksi atar.
+    Verilen dönem etiketlerini Coverpage sayfasından okunan (yıl, ay) bilgisine
+    göre kronolojik olarak sıralayıp her etikete sıra indeksi atar.
     """
     unique_labels = list(dict.fromkeys(labels))
     period_hints = period_hints or {}
@@ -325,8 +322,8 @@ def sort_month_labels(labels, period_hints=None):
 
 def _format_aylar_tek_tek(secilen_aylar, period_hints=None):
     """
-    Seçilen ay etiketlerini kronolojik sıraya göre dosya uzantılarından temizleyip
-    tek tek virgülle ayrılmış metin haline getirir.
+    Seçilen dönem etiketlerini Coverpage (yıl, ay) sırasına göre tek tek virgülle
+    ayrılmış metin haline getirir.
     """
     sirali = sort_month_labels(secilen_aylar, period_hints=period_hints)
     temiz_aylar = []
@@ -336,6 +333,38 @@ def _format_aylar_tek_tek(secilen_aylar, period_hints=None):
         if temiz:
             temiz_aylar.append(temiz)
     return ", ".join(temiz_aylar)
+
+
+def _sanitize_filename_token(text):
+    tr_ascii = str.maketrans({
+        'İ': 'I', 'I': 'I', 'ı': 'i',
+        'Ş': 'S', 'ş': 's',
+        'Ğ': 'G', 'ğ': 'g',
+        'Ü': 'U', 'ü': 'u',
+        'Ö': 'O', 'ö': 'o',
+        'Ç': 'C', 'ç': 'c',
+    })
+    s = str(text).translate(tr_ascii).strip()
+    s = re.sub(r'\.(xlsx|xls)$', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'[^A-Za-z0-9\-]+', '_', s)
+    s = re.sub(r'_+', '_', s).strip('_')
+    return s
+
+
+def _build_kapsam_filename_suffix(secilen_aylar, period_hints=None):
+    """
+    İndirilen Excel, PDF ve ZIP dosya adlarına eklenecek kapsam tarihi ekini üretir.
+    Örn: Tek ay -> 'Kasim_2026', 2-3 ay -> 'Ekim_2026_Kasim_2026', 4+ ay -> 'Ocak_2026-Kasim_2026'.
+    """
+    if not secilen_aylar:
+        return ""
+    sirali = sort_month_labels(list(dict.fromkeys(secilen_aylar)), period_hints=period_hints)
+    tokens = [_sanitize_filename_token(lbl) for lbl in sirali if _sanitize_filename_token(lbl)]
+    if not tokens:
+        return ""
+    if len(tokens) <= 3:
+        return "_".join(tokens)
+    return f"{tokens[0]}-{tokens[-1]}"
 
 
 def style_gradient_safe(styler, subset_col, cmap_type="Blues"):
@@ -1013,7 +1042,12 @@ def load_data(files, asm_mapping, ilce_mapping=None):
         dosya_adi = file.name
         xls = pd.ExcelFile(file)
         cp_year, cp_month = _extract_coverpage_period(xls)
-        coverpage_donem_str = f"{cp_year:04d}-{cp_month:02d}" if (cp_year > 0 and cp_month) else ""
+        if cp_month and 1 <= cp_month <= 12:
+            coverpage_donem_str = f"{cp_year:04d}-{cp_month:02d}" if cp_year > 0 else f"0000-{cp_month:02d}"
+            donem_etiketi = _format_coverpage_period_label(cp_year, cp_month, fallback=dosya_adi)
+        else:
+            coverpage_donem_str = ""
+            donem_etiketi = dosya_adi
         
         if 'Birim Bazında' in xls.sheet_names:
             df_test = pd.read_excel(xls, sheet_name='Birim Bazında', nrows=5)
@@ -1038,7 +1072,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
                     .str.extract(r'(\d+)\s*\.?(?:Nolu|No\b|AHB|Aile\s*Hek)', flags=re.IGNORECASE)[0]
                     .fillna("Bilinmiyor")
                 )
-                temp_df['Dosya (Ay)'] = dosya_adi
+                temp_df['Dosya (Ay)'] = donem_etiketi
                 temp_df['Coverpage_Donem'] = coverpage_donem_str
                 
                 def get_col(df, keyword, val_type):
@@ -1114,7 +1148,7 @@ def load_data(files, asm_mapping, ilce_mapping=None):
             df_old[f'{t} Yapılan'] = (oran * gereken / 100).round().fillna(0)
             
         df_old_final = df_old[['Birim Adı', 'Birim ID', 'Mamografi Gereken', 'Mamografi Yapılan', 'Serviks Gereken', 'Serviks Yapılan', 'Kolorektal Gereken', 'Kolorektal Yapılan']].copy()
-        df_old_final['Dosya (Ay)'] = dosya_adi
+        df_old_final['Dosya (Ay)'] = donem_etiketi
         df_old_final['Coverpage_Donem'] = coverpage_donem_str
         tum_veriler.append(df_old_final)
 
@@ -1266,6 +1300,7 @@ def render_on_demand_pdf_button(df_pdf, title, file_name, button_label, key, ust
         tuple(df_pdf.iloc[0].astype(str)) if not df_pdf.empty else (),
         tuple(df_pdf.iloc[-1].astype(str)) if not df_pdf.empty else (),
         len(ust_bilgi_b64) if ust_bilgi_b64 else 0,
+        file_name,
     )
 
     if st.session_state.get(sig_key) != current_sig:
@@ -2217,6 +2252,8 @@ def render_ilce_bazli_rapor_fragment(
     period_hints=None,
 ):
     sirali_ay_isimleri = sort_month_labels(secilen_aylar, period_hints=period_hints)
+    kapsam_dosya_eki = _build_kapsam_filename_suffix(secilen_aylar, period_hints=period_hints)
+    kapsam_suffix = f"_{kapsam_dosya_eki}" if kapsam_dosya_eki else ""
     logo_hash = (len(kantar_logo_b64) if kantar_logo_b64 else 0) + (len(ust_bilgi_b64) if ust_bilgi_b64 else 0)
     b1_mamo_sig = (
         sum(birinci_basamak_map.values()) + len(birinci_basamak_map)
@@ -2254,7 +2291,7 @@ def render_ilce_bazli_rapor_fragment(
         st.download_button(
             label="📥 İstanbul İl Geneli Yönetici Özeti İndir (PDF)",
             data=il_ozet_pdf,
-            file_name="Istanbul_Il_Geneli_KANTAR_Yonetici_Ozeti.pdf",
+            file_name=f"Istanbul_Il_Geneli_KANTAR_Yonetici_Ozeti{kapsam_suffix}.pdf",
             mime="application/pdf",
             key=f"istanbul_yonetici_ozeti_pdf_btn_{key_prefix}"
         )
@@ -2302,7 +2339,7 @@ def render_ilce_bazli_rapor_fragment(
                             birinci_basamak_hpv_map=birinci_basamak_hpv_map,
                             period_hints=period_hints,
                         )
-                        zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu.pdf", ilce_pdf_bytes)
+                        zf.writestr(f"{ilce_adi}_Ilce_KANTAR_Raporu{kapsam_suffix}.pdf", ilce_pdf_bytes)
                         progress_bar.progress(idx / toplam_ilce)
                 
                 status_text.empty()
@@ -2314,7 +2351,7 @@ def render_ilce_bazli_rapor_fragment(
             st.download_button(
                 label="📥 Tüm İlçelerin Raporlarını Toplu İndir (ZIP)",
                 data=st.session_state[zip_cache_key],
-                file_name="Tum_Ilceler_KANTAR_Raporlari.zip",
+                file_name=f"Tum_Ilceler_KANTAR_Raporlari{kapsam_suffix}.zip",
                 mime="application/zip",
                 key="toplu_zip_indir_btn"
             )
@@ -2351,7 +2388,7 @@ def render_ilce_bazli_rapor_fragment(
         st.download_button(
             label=f"📥 {secilen_ilce} Raporunu İndir (PDF)",
             data=pdf_data,
-            file_name=f"{secilen_ilce}_Ilce_KANTAR_Raporu.pdf",
+            file_name=f"{secilen_ilce}_Ilce_KANTAR_Raporu{kapsam_suffix}.pdf",
             mime="application/pdf"
         )
 
@@ -2403,6 +2440,8 @@ def render_ilce_bazli_rapor_fragment(
 def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar, ust_bilgi_b64):
     st.subheader("📈 Aylık Trend ve Gelişim Analizi")
     period_hints = build_period_hints_from_df(df_filtrelenmis_ay)
+    kapsam_dosya_eki = _build_kapsam_filename_suffix(secilen_aylar, period_hints=period_hints)
+    kapsam_suffix = f"_{kapsam_dosya_eki}" if kapsam_dosya_eki else ""
     
     if len(secilen_aylar) < 2:
         st.info("Trend analizi yapabilmek için sol menüden en az 2 farklı ay (dosya) seçmelisiniz.")
@@ -2659,14 +2698,14 @@ def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar,
                     st.download_button(
                         label=f"📥 Excel İndir ({tarama_turu} Matrisi)",
                         data=get_excel(mat_pivot),
-                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.xlsx",
+                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}{kapsam_suffix}.xlsx",
                         key=f"trend_matris_excel_btn_{tarama_turu}"
                     )
                 with c_mat_pdf:
                     render_on_demand_pdf_button(
                         df_pdf=matris_pdf_df,
                         title=f"{hedef_isim} - Aylık Performans Matrisi ({tarama_turu})",
-                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}.pdf",
+                        file_name=f"Aylik_Performans_Matrisi_{tarama_turu}{kapsam_suffix}.pdf",
                         button_label=f"📄 PDF İndir ({tarama_turu} Matrisi)",
                         key=f"trend_matris_pdf_btn_{tarama_turu}_{matris_kirilim}",
                         ust_bilgi_b64=ust_bilgi_b64,
@@ -2690,6 +2729,8 @@ def render_aylik_trend_fragment(df_filtrelenmis_ay, secilen_ilce, secilen_aylar,
 def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b64):
     st.subheader("🚨 Acil Müdahale Gerektiren Birimler (Tarama Yapılmayan / %0 Birimler)")
     period_hints = build_period_hints_from_df(df_filtrelenmis_ay)
+    kapsam_dosya_eki = _build_kapsam_filename_suffix(df_filtrelenmis_ay['Dosya (Ay)'].unique().tolist(), period_hints=period_hints)
+    kapsam_suffix = f"_{kapsam_dosya_eki}" if kapsam_dosya_eki else ""
     st.markdown("Bu sekmede, seçilen ilçe ve aylar kapsamında **birim özelinde hangi aylarda sıfır tarama yapıldığı** ve **kaç kez sıfır alındığı** tarama türüne göre ayrı sekmelerde listelenmektedir.")
     
     if secilen_ilce != "Tüm İlçeler":
@@ -2746,14 +2787,14 @@ def render_acil_mudahale_fragment(df_filtrelenmis_ay, secilen_ilce, ust_bilgi_b6
             st.download_button(
                 f"📥 Excel İndir ({tarama_turu} Sıfır Listesi)",
                 data=get_excel(df_birim_ozet),
-                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.xlsx",
+                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar{kapsam_suffix}.xlsx",
                 key=f"acil_excel_btn_{tarama_turu}"
             )
         with col_pdf:
             render_on_demand_pdf_button(
                 df_pdf=df_birim_ozet,
                 title=f"{tarama_turu} - Acil Müdahale Sıfır Tarama Birimleri",
-                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar.pdf",
+                file_name=f"{tarama_turu}_Acil_Mudahale_Sifir_Taramalar{kapsam_suffix}.pdf",
                 button_label=f"📄 PDF İndir ({tarama_turu} Sıfır Listesi)",
                 key=f"acil_pdf_btn_{tarama_turu}_{secilen_ilce}",
                 ust_bilgi_b64=ust_bilgi_b64,
@@ -2845,6 +2886,8 @@ if yuklenen_dosyalar:
 
         if secilen_aylar:
             df_filtrelenmis_ay = df_ham[df_ham['Dosya (Ay)'].isin(secilen_aylar)]
+            kapsam_dosya_eki = _build_kapsam_filename_suffix(secilen_aylar, period_hints=period_hints)
+            kapsam_suffix = f"_{kapsam_dosya_eki}" if kapsam_dosya_eki else ""
             
             agg_funcs = {
                 'Birim ID': 'first',
@@ -2983,12 +3026,12 @@ if yuklenen_dosyalar:
                 
                 col1, col2 = st.columns(2)
                 with col1:
-                    st.download_button("📥 Excel İndir (İlçe)", data=get_excel(ilce_grup_sirali), file_name=f"{tarama_turu}_Ilce_Siralama.xlsx", key=f"{tarama_turu}_ilce_ex")
+                    st.download_button("📥 Excel İndir (İlçe)", data=get_excel(ilce_grup_sirali), file_name=f"{tarama_turu}_Ilce_Siralama{kapsam_suffix}.xlsx", key=f"{tarama_turu}_ilce_ex")
                 with col2:
                     render_on_demand_pdf_button(
                         df_pdf=ilce_grup_pdf,
                         title=f"{ilce_baslik} - {tarama_turu} İlçe Sıralaması",
-                        file_name=f"{tarama_turu}_Ilce_Siralama.pdf",
+                        file_name=f"{tarama_turu}_Ilce_Siralama{kapsam_suffix}.pdf",
                         button_label="📄 PDF İndir (İlçe)",
                         key=f"{tarama_turu}_ilce_pdf_{secilen_ilce}",
                         ust_bilgi_b64=ust_bilgi_b64,
@@ -3073,14 +3116,14 @@ if yuklenen_dosyalar:
                         st.download_button(
                             "📥 Excel İndir (1. Basamak İlçe)",
                             data=get_excel(tablo_1bas_df),
-                            file_name="1_Basamak_Mamografi_Ilce_Siralama.xlsx",
+                            file_name=f"1_Basamak_Mamografi_Ilce_Siralama{kapsam_suffix}.xlsx",
                             key="mamografi_1bas_ilce_ex"
                         )
                     with cb1_pdf:
                         render_on_demand_pdf_button(
                             df_pdf=tablo_1bas_pdf,
                             title=f"{ilce_baslik} - 1. Basamak Mamografi İlçe Sıralaması",
-                            file_name="1_Basamak_Mamografi_Ilce_Siralama.pdf",
+                            file_name=f"1_Basamak_Mamografi_Ilce_Siralama{kapsam_suffix}.pdf",
                             button_label="📄 PDF İndir (1. Basamak İlçe)",
                             key=f"mamografi_1bas_ilce_pdf_{secilen_ilce}",
                             ust_bilgi_b64=ust_bilgi_b64,
@@ -3165,14 +3208,14 @@ if yuklenen_dosyalar:
                         st.download_button(
                             "📥 Excel İndir (1. Basamak HPV İlçe)",
                             data=get_excel(tablo_1bas_hpv_df),
-                            file_name="1_Basamak_HPV_Ilce_Siralama.xlsx",
+                            file_name=f"1_Basamak_HPV_Ilce_Siralama{kapsam_suffix}.xlsx",
                             key="serviks_1bas_hpv_ilce_ex"
                         )
                     with cbh1_pdf:
                         render_on_demand_pdf_button(
                             df_pdf=tablo_1bas_hpv_pdf,
                             title=f"{ilce_baslik} - 1. Basamak HPV Taraması İlçe Sıralaması",
-                            file_name="1_Basamak_HPV_Ilce_Siralama.pdf",
+                            file_name=f"1_Basamak_HPV_Ilce_Siralama{kapsam_suffix}.pdf",
                             button_label="📄 PDF İndir (1. Basamak HPV İlçe)",
                             key=f"serviks_1bas_hpv_ilce_pdf_{secilen_ilce}",
                             ust_bilgi_b64=ust_bilgi_b64,
@@ -3201,12 +3244,12 @@ if yuklenen_dosyalar:
                 
                 col3, col4 = st.columns(2)
                 with col3:
-                    st.download_button("📥 Excel İndir (ASM)", data=get_excel(asm_grup_sirali), file_name=f"{tarama_turu}_ASM_Siralama.xlsx", key=f"{tarama_turu}_asm_ex")
+                    st.download_button("📥 Excel İndir (ASM)", data=get_excel(asm_grup_sirali), file_name=f"{tarama_turu}_ASM_Siralama{kapsam_suffix}.xlsx", key=f"{tarama_turu}_asm_ex")
                 with col4:
                     render_on_demand_pdf_button(
                         df_pdf=asm_grup_pdf,
                         title=f"{ilce_baslik} - {tarama_turu} ASM Sıralaması",
-                        file_name=f"{tarama_turu}_ASM_Siralama.pdf",
+                        file_name=f"{tarama_turu}_ASM_Siralama{kapsam_suffix}.pdf",
                         button_label="📄 PDF İndir (ASM)",
                         key=f"{tarama_turu}_asm_pdf_{secilen_ilce}_{min_oran}_{max_oran}",
                         ust_bilgi_b64=ust_bilgi_b64,
@@ -3239,12 +3282,12 @@ if yuklenen_dosyalar:
                     
                     col5, col6 = st.columns(2)
                     with col5:
-                        st.download_button("📥 Excel İndir (Birim)", data=get_excel(gosterilecek_df), file_name=f"{tarama_turu}_Birim_Siralama.xlsx", key=f"{tarama_turu}_birim_ex")
+                        st.download_button("📥 Excel İndir (Birim)", data=get_excel(gosterilecek_df), file_name=f"{tarama_turu}_Birim_Siralama{kapsam_suffix}.xlsx", key=f"{tarama_turu}_birim_ex")
                     with col6:
                         render_on_demand_pdf_button(
                             df_pdf=gosterilecek_pdf,
                             title=f"{ilce_baslik} - {tarama_turu} Birim Bazlı Sıralama",
-                            file_name=f"{tarama_turu}_Birim_Siralama.pdf",
+                            file_name=f"{tarama_turu}_Birim_Siralama{kapsam_suffix}.pdf",
                             button_label="📄 PDF İndir (Birim)",
                             key=f"{tarama_turu}_birim_pdf_{secilen_ilce}_{min_oran}_{max_oran}",
                             ust_bilgi_b64=ust_bilgi_b64,
@@ -3315,10 +3358,15 @@ if yuklenen_dosyalar:
                         )
                         st.markdown("Eşleştirme tablonuzu güncellemek için aşağıdaki listeyi inceleyebilir veya Excel olarak indirebilirsiniz:")
                         st.dataframe(eslesmeyen_ozet, use_container_width=True)
+                        tum_kapsam_eki = _build_kapsam_filename_suffix(
+                            df_ham['Dosya (Ay)'].unique().tolist(),
+                            period_hints=period_hints
+                        )
+                        tum_kapsam_suffix = f"_{tum_kapsam_eki}" if tum_kapsam_eki else ""
                         st.download_button(
                             label="📥 Eşleşmeyen AHB Birimlerini İndir (Excel)",
                             data=get_excel(eslesmeyen_ozet),
-                            file_name="Eslesmeyen_Yeni_AHB_Birimleri.xlsx",
+                            file_name=f"Eslesmeyen_Yeni_AHB_Birimleri{tum_kapsam_suffix}.xlsx",
                             key="eslesmeyen_ahb_excel_btn"
                         )
 
