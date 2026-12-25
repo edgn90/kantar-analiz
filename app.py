@@ -71,18 +71,6 @@ def normalize_tr_text(text):
     return s
 
 
-def _norm_tr(text):
-    tr_map = str.maketrans({
-        "İ": "i", "I": "i", "ı": "i",
-        "Ş": "s", "ş": "s",
-        "Ğ": "g", "ğ": "g",
-        "Ü": "u", "ü": "u",
-        "Ö": "o", "ö": "o",
-        "Ç": "c", "ç": "c",
-    })
-    return re.sub(r"\s+", " ", str(text).translate(tr_map).lower()).strip()
-
-
 _ILCE_NORM_LIST = sorted(
     [(d, normalize_tr_text(d)) for d in ISTANBUL_39_ILCELER],
     key=lambda x: len(x[1]),
@@ -1045,67 +1033,6 @@ def load_birinci_basamak_hpv(files):
     return counts
 
 
-def oku_birim_bazinda_excel(file, xls=None):
-    """
-    'Birim Bazında' sayfasını otomatik bulur, başlık satırını tespit eder ve
-    'Birim Adi' / 'Birim Adı' varyasyonlarını standart 'Birim Adı' başlığına çevirir.
-    """
-    dosya_adi = getattr(file, "name", str(file))
-    if xls is None:
-        xls = pd.ExcelFile(file)
-
-    # 1. Hedef sayfayı bul ('Birim Bazında' öncelikli; yoksa içinde 'birim adi' geçen sayfa)
-    hedef_sayfa = next(
-        (s for s in xls.sheet_names if _norm_tr(s) == "birim bazinda"),
-        None,
-    )
-    if hedef_sayfa is None:
-        for s in xls.sheet_names:
-            if _norm_tr(s) in ("coverpage", "__metainfo"):
-                continue
-            df_onizleme = pd.read_excel(xls, sheet_name=s, header=None, nrows=15)
-            for _, row in df_onizleme.iterrows():
-                if any(_norm_tr(c) in ("birim adi", "birim") for c in row.tolist() if pd.notna(c)):
-                    hedef_sayfa = s
-                    break
-            if hedef_sayfa is not None:
-                break
-
-    if hedef_sayfa is None:
-        hedef_sayfa = xls.sheet_names[0]
-
-    # 2. Başlık satırını dinamik bul
-    df_temp = pd.read_excel(xls, sheet_name=hedef_sayfa, header=None, nrows=15)
-    header_idx = 0
-    for idx, row in df_temp.iterrows():
-        hucreler = [_norm_tr(c) for c in row.tolist() if pd.notna(c)]
-        if any(h in ("birim adi", "birim") for h in hucreler):
-            header_idx = idx
-            break
-
-    df = pd.read_excel(xls, sheet_name=hedef_sayfa, header=header_idx)
-    df.columns = [re.sub(r"\s+", " ", str(c)).strip() for c in df.columns]
-
-    # 3. 'Birim Adi' / 'BİRİM ADI' varyasyonlarını 'Birim Adı' olarak standartlaştır
-    yeniden_adlandir = {}
-    for col in df.columns:
-        c_norm = _norm_tr(col)
-        if c_norm in ("birim adi", "birim"):
-            yeniden_adlandir[col] = "Birim Adı"
-        elif c_norm == "birim id":
-            yeniden_adlandir[col] = "Birim ID"
-        elif c_norm == "kronik hastalik":
-            yeniden_adlandir[col] = "Kronik Hastalık"
-
-    if yeniden_adlandir:
-        df = df.rename(columns=yeniden_adlandir)
-
-    if "Birim Adı" not in df.columns:
-        raise ValueError(f"'{dosya_adi}' dosyasında 'Birim Adı' başlığı bulunamadı.")
-
-    return df
-
-
 @st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
@@ -1121,88 +1048,71 @@ def load_data(files, asm_mapping, ilce_mapping=None):
         else:
             coverpage_donem_str = ""
             donem_etiketi = dosya_adi
-
-        df_sheet = oku_birim_bazinda_excel(file, xls=xls)
-        norm_col_map = {_norm_tr(c): c for c in df_sheet.columns}
-
-        if 'kronik hastalik' in norm_col_map:
-            df_raw = df_sheet.copy()
-            col_rename_pivot = {}
-            for c in df_raw.columns:
-                cn = _norm_tr(c)
-                if cn == 'kronik hastalik':
-                    col_rename_pivot[c] = 'kronik hastalik'
-                elif 'gereken' in cn:
-                    col_rename_pivot[c] = 'aylik gereken'
-                elif 'yapilan' in cn:
-                    col_rename_pivot[c] = 'yapilan'
-            df_raw = df_raw.rename(columns=col_rename_pivot)
-
-            for val_c in ('aylik gereken', 'yapilan'):
-                if val_c in df_raw.columns:
-                    df_raw[val_c] = (
-                        pd.to_numeric(df_raw[val_c], errors='coerce')
-                        .replace([float('inf'), float('-inf')], 0)
-                        .fillna(0)
-                    )
-                else:
-                    df_raw[val_c] = 0.0
-
-            df_pivot = df_raw.pivot_table(
-                index=['Birim Adı'],
-                columns='kronik hastalik',
-                values=['aylik gereken', 'yapilan'],
-                aggfunc='sum'
-            ).reset_index()
-
-            df_pivot.columns = [
-                '_'.join([str(part) for part in col if str(part) != '']).strip('_')
-                if isinstance(col, tuple) else str(col)
-                for col in df_pivot.columns.values
-            ]
-
-            temp_df = pd.DataFrame()
-            temp_df['Birim Adı'] = df_pivot['Birim Adı']
-
-            regex_birim_id = (
-                temp_df['Birim Adı']
-                .astype(str)
-                .str.extract(r'(\d+)\s*\.?(?:Nolu|No\b|AHB|Aile\s*Hek)', flags=re.IGNORECASE)[0]
-            )
-            if 'Birim ID' in df_raw.columns:
-                valid_ids = df_raw[df_raw['Birim ID'].notna()].copy()
-                valid_ids['Birim ID'] = valid_ids['Birim ID'].astype(str).str.strip()
-                valid_ids = valid_ids[(valid_ids['Birim ID'] != '') & (valid_ids['Birim ID'].str.lower() != 'nan')]
-                id_lookup = valid_ids.drop_duplicates('Birim Adı').set_index('Birim Adı')['Birim ID']
-                temp_df['Birim ID'] = temp_df['Birim Adı'].map(id_lookup).fillna(regex_birim_id).fillna("Bilinmiyor")
-            else:
-                temp_df['Birim ID'] = regex_birim_id.fillna("Bilinmiyor")
-
-            temp_df['Dosya (Ay)'] = donem_etiketi
-            temp_df['Coverpage_Donem'] = coverpage_donem_str
-
-            def get_col(df, keyword, val_type):
-                for c in df.columns:
-                    c_norm = _norm_tr(c)
-                    if val_type in c_norm and keyword in c_norm:
-                        return (
-                            pd.to_numeric(df[c], errors='coerce')
-                            .replace([float('inf'), float('-inf')], 0)
-                            .fillna(0)
-                        )
-                return pd.Series([0.0] * len(df))
-
-            temp_df['Mamografi Gereken'] = get_col(df_pivot, 'mamograf', 'gereken')
-            temp_df['Mamografi Yapılan'] = get_col(df_pivot, 'mamograf', 'yapilan')
-            temp_df['Serviks Gereken'] = get_col(df_pivot, 'serv', 'gereken')
-            temp_df['Serviks Yapılan'] = get_col(df_pivot, 'serv', 'yapilan')
-            temp_df['Kolorektal Gereken'] = get_col(df_pivot, 'kolorek', 'gereken')
-            temp_df['Kolorektal Yapılan'] = get_col(df_pivot, 'kolorek', 'yapilan')
-
-            tum_veriler.append(temp_df)
-            continue
-
-        df_old = df_sheet.copy()
+        
+        if 'Birim Bazında' in xls.sheet_names:
+            df_test = pd.read_excel(xls, sheet_name='Birim Bazında', nrows=5)
+            if any('kronik hastalik' in str(c).lower().replace('ı', 'i') for c in df_test.columns):
+                df_raw = pd.read_excel(xls, sheet_name='Birim Bazında')
+                df_raw.columns = [str(c).strip().lower().replace('ı', 'i') for c in df_raw.columns]
+                
+                df_pivot = df_raw.pivot_table(
+                    index=['birim adi'], 
+                    columns='kronik hastalik', 
+                    values=['aylik gereken', 'yapilan'],
+                    aggfunc='sum'
+                ).reset_index()
+                
+                df_pivot.columns = ['_'.join(col).strip('_') for col in df_pivot.columns.values]
+                
+                temp_df = pd.DataFrame()
+                temp_df['Birim Adı'] = df_pivot['birim adi']
+                temp_df['Birim ID'] = (
+                    temp_df['Birim Adı']
+                    .astype(str)
+                    .str.extract(r'(\d+)\s*\.?(?:Nolu|No\b|AHB|Aile\s*Hek)', flags=re.IGNORECASE)[0]
+                    .fillna("Bilinmiyor")
+                )
+                temp_df['Dosya (Ay)'] = donem_etiketi
+                temp_df['Coverpage_Donem'] = coverpage_donem_str
+                
+                def get_col(df, keyword, val_type):
+                    for c in df.columns:
+                        if val_type in c.lower() and keyword.lower() in c.lower():
+                            return (
+                                pd.to_numeric(df[c], errors='coerce')
+                                .replace([float('inf'), float('-inf')], 0)
+                                .fillna(0)
+                            )
+                    return pd.Series([0.0]*len(df))
+                
+                temp_df['Mamografi Gereken'] = get_col(df_pivot, 'mamograf', 'gereken')
+                temp_df['Mamografi Yapılan'] = get_col(df_pivot, 'mamograf', 'yapilan')
+                temp_df['Serviks Gereken'] = get_col(df_pivot, 'serv', 'gereken')
+                temp_df['Serviks Yapılan'] = get_col(df_pivot, 'serv', 'yapilan')
+                temp_df['Kolorektal Gereken'] = get_col(df_pivot, 'kolorek', 'gereken')
+                temp_df['Kolorektal Yapılan'] = get_col(df_pivot, 'kolorek', 'yapilan')
+                
+                tum_veriler.append(temp_df)
+                continue
+                
+        df_temp = pd.read_excel(xls, header=None, nrows=15)
+        header_idx = 1 
+        for i, row in df_temp.iterrows():
+            row_str = " ".join([str(h).lower() for h in row.tolist()])
+            if "birim" in row_str and "oran" in row_str:
+                header_idx = i
+                break
+                
+        df_old = pd.read_excel(xls, header=header_idx)
+        df_old.columns = [str(c).strip() for c in df_old.columns]
+        
+        sutun_degisiklikleri = {}
+        for col in df_old.columns:
+            if col.lower() == "birim adi": sutun_degisiklikleri[col] = "Birim Adı"
+            elif col.lower() == "birim id": sutun_degisiklikleri[col] = "Birim ID"
+        if sutun_degisiklikleri:
+            df_old = df_old.rename(columns=sutun_degisiklikleri)
+            
         df_old = df_old.rename(columns={
             'Birim Id': 'Birim ID',
             'Gereken Tarama': 'Mamografi Gereken', 'Oran(%)': 'Mamografi Oranı',
