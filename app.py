@@ -884,7 +884,14 @@ def load_birinci_basamak_mamografi(files):
             df_raw = pd.read_excel(xls, sheet_name=sheet)
             # İptal Tarihi boş olanlar (NaT) aktif çekimlerdir
             if 'İptal Tarihi' in df_raw.columns:
+                # Excel'den gelebilecek string veya farklı formatları garantilemek için datetime'a zorla
+                df_raw['İptal Tarihi'] = pd.to_datetime(df_raw['İptal Tarihi'], errors='coerce')
                 df_raw = df_raw[df_raw['İptal Tarihi'].isna()]
+            
+            # Ekstra güvenlik: Geçerli bir kayıt tarihi olmayan satırları da atla
+            if 'Kayıt Tarihi' in df_raw.columns:
+                df_raw['Kayıt Tarihi'] = pd.to_datetime(df_raw['Kayıt Tarihi'], errors='coerce')
+                df_raw = df_raw[df_raw['Kayıt Tarihi'].notna()]
             
             for kurum in df_raw['Kurum'].dropna():
                 raw_ilce = normalize_tr_text(str(kurum))
