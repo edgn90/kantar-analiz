@@ -1034,6 +1034,51 @@ def load_birinci_basamak_hpv(files):
 
 
 @st.cache_data(show_spinner=False)
+def load_birinci_basamak_ggk(files):
+    if not files:
+        return None
+    file_list = files if isinstance(files, (list, tuple)) else [files]
+    norm_to_canonical = {normalize_tr_text(d): d for d in ISTANBUL_39_ILCELER}
+    norm_to_canonical["eyup"] = "Eyüpsultan"
+    counts = {d: 0 for d in ISTANBUL_39_ILCELER}
+    for f in file_list:
+        xls = pd.ExcelFile(f)
+        sheet = next((s for s in xls.sheet_names if normalize_tr_text(s) in ("ilce_bazli_ozet", "ilce bazli ozet")), xls.sheet_names[0])
+        df_raw = pd.read_excel(xls, sheet_name=sheet, header=None)
+        header_idx = 0
+        best_score = -1
+        for i, row in df_raw.head(15).iterrows():
+            cells = [normalize_tr_text(v) for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
+            if len(cells) < 2: continue
+            score = 0
+            if any(c in ("ilce", "ilce adi") or "ilce" in c for c in cells): score += 2
+            if any("toplam tarama" in c or "aktif" in c for c in cells): score += 3
+            if any(k in c for c in cells for k in ("toplam kayit", "kurum sayisi", "iptal", "gecerli istem", "cekim", "tarama", "ggk", "gaitada gizli kan", "kolorektal", "test", "numune")): score += 2
+            if score > best_score and score >= 4:
+                best_score = score
+                header_idx = i
+        df_ggk = pd.read_excel(xls, sheet_name=sheet, header=header_idx)
+        df_ggk.columns = [str(c).strip() for c in df_ggk.columns]
+        ilce_col = next((c for c in df_ggk.columns if "ilce" in normalize_tr_text(c)), None)
+        val_col = next((c for c in df_ggk.columns if "toplam tarama" in normalize_tr_text(c) and "ort" not in normalize_tr_text(c) and "oran" not in normalize_tr_text(c)), None)
+        if val_col is None: val_col = next((c for c in df_ggk.columns if "aktif" in normalize_tr_text(c) and "ort" not in normalize_tr_text(c)), None)
+        if val_col is None: val_col = next((c for c in df_ggk.columns if any(k in normalize_tr_text(c) for k in ("tarama", "islem", "gecerli", "sayi", "test", "ggk", "numune")) and not any(ex in normalize_tr_text(c) for ex in ("ort", "oran", "ilce", "kurum"))), None)
+        if ilce_col is None or val_col is None: continue
+        for _, row in df_ggk.iterrows():
+            raw_ilce = normalize_tr_text(row[ilce_col])
+            if not raw_ilce or raw_ilce in ("nan", "none") or "toplam" in raw_ilce or "belirtilmemis" in raw_ilce: continue
+            canonical = norm_to_canonical.get(raw_ilce)
+            if canonical is None:
+                for k, v in norm_to_canonical.items():
+                    if k in raw_ilce:
+                        canonical = v
+                        break
+            if canonical:
+                counts[canonical] += safe_int(row[val_col])
+    return counts
+
+
+@st.cache_data(show_spinner=False)
 def load_data(files, asm_mapping, ilce_mapping=None):
     tum_veriler = []
     ilce_mapping = ilce_mapping or {}
@@ -1529,12 +1574,13 @@ def get_istanbul_yonetici_ozeti_pdf(
     sunulacak_makam="İl Sağlık Müdürlüğü Makamına",
     birinci_basamak_map=None,
     birinci_basamak_hpv_map=None,
+    birinci_basamak_ggk_map=None,
     period_hints=None,
 ):
     """
     Tüm İstanbul ilçelerinin 3 tarama türündeki il geneli sayı/oranlarını, %70 hedef barajını
     geçen ilçe özetini, 2 sütunlu kompakt sıralama grafiklerini ve dikey A4 sayfasına tek
-    bakışta sığan hücre içi birleştirilmiş 8 sütunlu karşılaştırmalı ilçe tablosunu üretir.
+    bakışta sığan hücre içi birleştirilmiş karşılaştırmalı ilçe tablosunu üretir.
     """
     fonts_loaded, font_face_css = setup_fonts()
     font_family = '"DejaVuSans", sans-serif' if fonts_loaded else "Helvetica, Arial, sans-serif"
@@ -1542,6 +1588,7 @@ def get_istanbul_yonetici_ozeti_pdf(
     aylar_str = _format_aylar_tek_tek(secilen_aylar, period_hints=period_hints)
     has_1bas = isinstance(birinci_basamak_map, dict)
     has_1bas_hpv = isinstance(birinci_basamak_hpv_map, dict)
+    has_1bas_ggk = isinstance(birinci_basamak_ggk_map, dict)
 
     df_ilceler = df[df['İlçe'] != "Diğer/Kurum Tabiplikleri"].copy()
     if df_ilceler.empty:
@@ -1589,6 +1636,21 @@ def get_istanbul_yonetici_ozeti_pdf(
             ascending=[False, False, True],
         ).reset_index(drop=True)
         ilce_grup['1. Basamak HPV Sıra'] = ilce_grup.index + 1
+
+    if has_1bas_ggk:
+        ilce_grup['1. Basamak GGK'] = ilce_grup['İlçe'].map(
+            lambda d: safe_int(birinci_basamak_ggk_map.get(d, 0))
+        )
+        ilce_grup['1. Basamak GGK Oranı'] = (
+            (ilce_grup['1. Basamak GGK'] / ilce_grup['Kolorektal Gereken'] * 100)
+            .replace([float('inf'), float('-inf')], 0)
+            .fillna(0)
+        )
+        ilce_grup = ilce_grup.sort_values(
+            by=['1. Basamak GGK Oranı', '1. Basamak GGK', 'İlçe'],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
+        ilce_grup['1. Basamak GGK Sıra'] = ilce_grup.index + 1
 
     ilce_grup['Ortalama Oran'] = (
         ilce_grup['Mamografi Oranı'] + ilce_grup['Serviks Oranı'] + ilce_grup['Kolorektal Oranı']
